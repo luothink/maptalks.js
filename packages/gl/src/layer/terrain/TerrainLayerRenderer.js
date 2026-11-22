@@ -204,7 +204,7 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
         }
         this._debugTile(tileInfo, 'drawTile');
         let opacity = this.drawingCurrentTiles ? this.getTileOpacity(tileImage) : 1;
-        opacity *= (this.layer.options.opacity || 1);
+        opacity *= isNil(this.layer.options.opacity) ? 1 : this.layer.options.opacity;
         this._painter.addTerrainImage(tileInfo, tileImage, opacity);
     }
 
@@ -477,32 +477,45 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
             const cachedTile = renderer.getCachedTile(level0[i], false);
             if (!cachedTile) {
                 complete = false;
+                // 栅格蒙皮按需加载缺失瓦片；drawTileOnTerrain 图层（如 VectorTile）
+                // 需要完整瓦片上下文，仍由其 getTiles/getSkinTiles 调度，不能直接调用
+                // 栅格式 loadTile，否则会因缺少 extent2d 等字段中断整帧渲染。
+                if (!renderer.drawTileOnTerrain) {
+                    const skinTile = level0[i];
+                    const tilesLoading = renderer.tilesLoading;
+                    if ((!tilesLoading || !tilesLoading[skinTile.id]) && !renderer._tileQueueIds.has(skinTile.id)) {
+                        const res = skinLayer.getSpatialReference().getResolution(skinTile.z);
+                        const tileInfo = skinLayer.createTileNode(
+                            skinTile.x, skinTile.y, skinTile.z, skinTile.x, skinTile.y, res, 0, null, null, skinTile.id
+                        );
+                        tileInfo.offset = skinTile.offset;
+                        tileInfo.skinY = skinTile.skinY;
+                        renderer.loadTileQueue([tileInfo]);
+                    }
+                }
                 const parentTile = renderer.findParentTile(level0[i]);
                 if (parentTile) {
                     tiles.push(parentTile);
                 }
                 continue;
             }
-            // if (!cachedTile.info.terrainTileInfos) {
-            //     // 预先存好terrain的tileIndex，vt图层中查询高程时，无需再单独计算
-            //     cachedTile.info.terrainTileInfos = [];
-            // }
-            // if (cachedTile.info.terrainTileInfos.indexOf(terrainTileInfo) < 0) {
-            //     cachedTile.info.terrainTileInfos.push(terrainTileInfo);
-            // }
             tiles.push(cachedTile);
         }
 
         skinImages.currentSkins = skinImages.currentSkins || new Set();
-        const prevSkins = new Set();
+        // 【性能】先用无分配循环判定是否存在"已退役"（tile 已释放）的 skinImage，
+        // 真正的 prevSkins Set 延后到通过"无变化"快速返回判定之后才构建。
+        // 原实现在每次调用（每帧、每个 terrain tile、每个 skin 图层）都会分配一个
+        // prevSkins Set，即便随后立刻 return false。
+        // Compute the "retired" flag with an allocation-free loop first; the prevSkins
+        // Set is only built after the unchanged-set fast-return guard below, avoiding a
+        // per-frame / per-tile / per-skin-layer Set allocation on the common no-op path.
         let skinImageRetired = false;
         for (let i = 0; i < skinImages.length; i++) {
             if (!skinImages[i].tile) {
                 skinImageRetired = true;
-                continue;
+                break;
             }
-            const id = skinImages[i].tile.info.id;
-            prevSkins.add(id);
         }
         if (!tiles.length) {
             skinImages.currentSkins.clear();
@@ -512,11 +525,25 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
 
         }
 
-        const ids = tiles.map(t => t.info.id).join();
+        // 【性能】手工拼接 id 字符串，避免 tiles.map(...).join() 每帧产生一个中间数组。
+        // Build the ids string manually to avoid the intermediate array that
+        // tiles.map(...).join() allocates on every call.
+        let ids = tiles[0].info.id;
+        for (let i = 1; i < tiles.length; i++) {
+            ids += ',' + tiles[i].info.id;
+        }
         if (isSameVersion && !isInDebug && !needRefreshTerrainTile && !skinImageRetired && skinImages.tileIds === ids) {
             return false;
         }
         skinImages.tileIds = ids;
+        // 仅在确实需要重建时，才统计上一批 skin tile id。
+        // Only collect the previous skin-tile ids when a rebuild is actually needed.
+        const prevSkins = new Set();
+        for (let i = 0; i < skinImages.length; i++) {
+            if (skinImages[i].tile) {
+                prevSkins.add(skinImages[i].tile.info.id);
+            }
+        }
         let updated = false;
         // if (skinImages.length < tiles.length) {
         skinImages.currentSkins.clear();
@@ -845,7 +872,10 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
 
     _endFrame(context) {
         const renderCount = this._painter.endFrame(context);
-        if (renderCount && !Object.keys(this.tilesLoading).length) {
+        // 【性能】用无分配的键存在性判断替代 Object.keys().length，避免每帧分配临时数组。
+        // Allocation-free key presence check instead of Object.keys().length (which
+        // allocated a temporary array on every frame).
+        if (renderCount && !hasKeys(this.tilesLoading)) {
             this.layer.fire('terrainreadyandrender');
         }
     }
@@ -1763,6 +1793,22 @@ function isValidSkinImage(image) {
 
 function getParentRequestKey(x, y) {
     return x + '-' + y;
+}
+
+/**
+ * 无分配地判断对象是否存在自有可枚举键。
+ * Allocation-free check for whether an object has any own enumerable key.
+ */
+function hasKeys(obj) {
+    if (!obj) {
+        return false;
+    }
+    for (const k in obj) {
+        if (Object.prototype.hasOwnProperty.call(obj, k)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 

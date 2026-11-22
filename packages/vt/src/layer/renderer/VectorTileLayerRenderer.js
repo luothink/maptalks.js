@@ -21,12 +21,40 @@ const MAX_PENDING_PARSE = 128;
 // 相比数量配额，时间配额直接限制大瓦片/多瓦片集中回传时单帧 CPU 峰值，
 // 把解析工作摊平到后续帧，避免 rAF/事件处理超时掉帧。
 const DEFAULT_PARSE_TIME_BUDGET_PER_FRAME = 8;
-// 单个 url 的 per-tile 分片超时保护（ms）：正常情况下 _processTileBatch 每次调用
-// 至少处理一个 tile，分片必然收敛；该阈值仅作为最后兜底，避免因异常导致分片
-// 永久无法完成——此时 partial.parsing 恒为 true，暂存的点要素永不合并，
-// 且 _processTileBatch 反复 setToRedraw 使渲染循环无法收敛。
+// 单个 url 的解析分片超时保护（ms）：正常情况下 _processParseBatch（slot 阶段）与
+// _processTileBatch（per-tile 阶段）每次调用都至少推进一步，分片必然收敛；该阈值仅作为
+// 最后兜底，避免因异常导致分片永久无法完成——此时 partial.parsing 恒为 true，
+// 暂存的点要素永不合并，且反复 setToRedraw 使渲染循环无法收敛。
 const PARSING_TILE_TIMEOUT_MS = 10000;
+// 交互（拖拽/缩放/旋转）期间主线程每帧解析瓦片的时间上限（ms）。
+// 解析（_parseTileData / convertToPainterFeatures / onTileLoad 几何构建）全部发生在主线程，
+// 会与交互渲染争夺同一帧的预算；参考 mapbox-gl-js / maplibre-gl-js 的做法（瓦片解析在 worker、
+// 主线程只做 GPU 上传），交互帧把预算优先留给渲染，空闲后再全速解析补齐瓦片，
+// 从而避免拖拽/缩放时因单帧解析超时导致掉帧、卡顿。
+const INTERACTION_PARSE_TIME_BUDGET_MS = 3;
 const EMPTY_ARRAY = [];
+
+/**
+ * 统计对象自有可枚举键数量，但不分配临时数组。
+ * Counts own enumerable keys without allocating an intermediate array.
+ *
+ * 背景：`Object.keys(obj).length` 在每帧热路径（瓦片渲染主循环）会被调用多次，
+ * 每次都会新建一个键数组（视口瓦片 / 加载中瓦片可达数十~上百项），
+ * 造成持续的 GC 压力。参考 mapbox-gl / maplibre-gl 的做法（热路径避免分配），
+ * 改用 for-in 直接计数。
+ */
+function countKeys(obj) {
+    if (!obj) {
+        return 0;
+    }
+    let count = 0;
+    for (const k in obj) {
+        if (Object.prototype.hasOwnProperty.call(obj, k)) {
+            count++;
+        }
+    }
+    return count;
+}
 const CLEAR_COLOR = [0, 0, 0, 0];
 const TILE_POINT = new maptalks.Point(0, 0);
 const MINMAX = [];
@@ -352,8 +380,8 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
 
     //always redraw when map is interacting
     testIfNeedRedraw() {
-        const tilesInViewCount = this.tilesInView ? Object.keys(this.tilesInView).length : 0;
-        const tilesLoadingCount = this.tilesLoading ? Object.keys(this.tilesLoading).length : 0;
+        const tilesInViewCount = countKeys(this.tilesInView);
+        const tilesLoadingCount = countKeys(this.tilesLoading);
         const plugins = this._getFramePlugins();
         for (let i = 0; i < plugins.length; i++) {
             if (plugins[i] && plugins[i].needToRedraw()) {
@@ -837,34 +865,45 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
             // 若每帧都立即解析会撑爆单帧主线程负载导致 FPS 下降）。
             // 排队期间 _requestingMVT[url] 保留占用，同 url 的后续 tile（repeatWorld 等）
             // 仍会合并到同一批解析。
-            const queue = this._pendingParseQueue;
-            if (queue.length >= MAX_PENDING_PARSE) {
-                // 队列有界，超限丢弃最旧（该瓦片保持"简化显示"背景兜底）
-                const dropped = queue.shift();
-                this._pendingParseSet.delete(dropped.url);
-                // 【修复】被丢弃的数据不再解析，必须同步清除其 _requestingMVT 条目；
-                // 否则残留条目会让同 url 的后续 tile 被合并进已丢弃的加载批次而不再
-                // 发起请求，该瓦片永久停留在未上屏/缺数据状态。
-                if (dropped.url !== url) {
-                    delete this._requestingMVT[dropped.url];
-                }
-            }
-            if (this._pendingParseSet.has(url)) {
-                // 同 url 已排队，用新数据替换旧数据
-                for (let i = queue.length - 1; i >= 0; i--) {
-                    if (queue[i].url === url) {
-                        queue[i] = { url, err, data };
-                        break;
-                    }
-                }
-            } else {
-                this._pendingParseSet.add(url);
-                queue.push({ url, err, data });
-            }
+            this._enqueuePendingParse(url, err, data);
             return;
         }
         this._parseBudget--;
         this._parseMVTData(url, err, data, performance.now(), this._getParseTimeBudget());
+    }
+
+    /**
+     * 把待解析瓦片挂入有界等待队列（同 url 去重替换、超限丢弃最旧）。
+     * 由两条路径共用：本帧配额耗尽（_onReceiveMVTData）与已有解析分片在途（_parseMVTData
+     * 重入保护）。解析下沉后分片可跨帧，若不入队而是直接覆盖 _parsingTile 会丢失旧 entry
+     * 剩余 slot/tile；统一入队并复用同一上限，避免在途数据（含 transferred ArrayBuffer）
+     * 无界堆积。
+     */
+    _enqueuePendingParse(url, err, data) {
+        const queue = this._pendingParseQueue;
+        if (queue.length >= MAX_PENDING_PARSE) {
+            // 队列有界，超限丢弃最旧（该瓦片保持"简化显示"背景兜底）
+            const dropped = queue.shift();
+            this._pendingParseSet.delete(dropped.url);
+            // 【修复】被丢弃的数据不再解析，必须同步清除其 _requestingMVT 条目；
+            // 否则残留条目会让同 url 的后续 tile 被合并进已丢弃的加载批次而不再
+            // 发起请求，该瓦片永久停留在未上屏/缺数据状态。
+            if (dropped.url !== url) {
+                delete this._requestingMVT[dropped.url];
+            }
+        }
+        if (this._pendingParseSet.has(url)) {
+            // 同 url 已排队，用新数据替换旧数据
+            for (let i = queue.length - 1; i >= 0; i--) {
+                if (queue[i].url === url) {
+                    queue[i] = { url, err, data };
+                    break;
+                }
+            }
+        } else {
+            this._pendingParseSet.add(url);
+            queue.push({ url, err, data });
+        }
     }
 
     _getParseTimeBudget() {
@@ -880,16 +919,20 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
     }
 
     _drainParseQueue() {
-        // 每帧重置解析配额：图层配置优先，其次全局 maxTileParsePerFrame；
-        // 交互/宽限期内放大，保证过渡期解析跟得上、不拖慢"简化→精确"切换
-        // （与 _consumeTileQueue 的每帧预算策略一致）。
+        // 每帧重置解析配额：图层配置优先，其次全局 maxTileParsePerFrame。
+        // 【性能】交互期间不再放大解析配额，且收紧主线程解析时间预算：
+        // 解析是主线程 CPU 工作，交互帧只保留很小的时间片用于解析，
+        // 把帧预算优先留给渲染（对齐 mapbox/maplibre "worker 解析 + 主线程上传" 的策略）；
+        // 交互结束后（空闲/宽限期）再全速解析，尽快把积压瓦片补齐。
         let baseLimit = Math.max(1,
             this.layer.options['tileParseLimitPerFrame'] != null
                 ? this.layer.options['tileParseLimitPerFrame']
                 : maptalks.GlobalConfig.maxTileParsePerFrame
         );
         const map = this.map || this.getMap();
-        if (map && map.isInteracting() && baseLimit > 1) {
+        const interacting = !!(map && map.isInteracting && map.isInteracting());
+        if (!interacting && baseLimit > 1) {
+            // 空闲期适度放大配额，尽快消化解析队列（不影响交互流畅度）。
             baseLimit = Math.ceil(baseLimit * Math.max(maptalks.GlobalConfig.panLoadLimitMultiplier || 1, 1));
         }
         this._parseBudget = baseLimit;
@@ -897,15 +940,24 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
         // 集中回传"时单次解析本身耗时过长的问题（一次 postMessage 解析可达数百 ms），
         // 时间配额把 per-tile 工作切到后续帧，保证单帧 CPU 峰值有界。
         const timeStart = performance.now();
-        const timeBudget = this._getParseTimeBudget();
+        let timeBudget = this._getParseTimeBudget();
+        if (interacting) {
+            // 交互期严格限制主线程解析耗时，确保 rAF 回调在帧预算内完成，
+            // 避免拖拽/缩放时单帧被解析占满导致掉帧、卡顿。
+            timeBudget = Math.min(timeBudget, INTERACTION_PARSE_TIME_BUDGET_MS);
+        }
         // 超时兜底：单个 url 的分片长时间未完成时强制收尾，避免永久阻塞与渲染循环无法收敛。
         if (this._parsingTile && this._parsingTile.startTime &&
             timeStart - this._parsingTile.startTime > PARSING_TILE_TIMEOUT_MS) {
             this._finalizeTimedOutParsingTile();
         }
-        // 优先恢复上一帧未完成的 per-tile 分片（repeatWorld 多瓦片场景）
+        // 优先恢复上一帧未完成的解析分片。解析入口 _parseMVTData 现为两阶段分片：
+        //  阶段一（slot）：data.data（原生几何）/ data.featureData（插件）各 slot 的
+        //    转换（convertToPainterFeatures + 属性驻留），逐 slot 推进；
+        //  阶段二（tile）：copyTileData + onTileLoad 几何构建（repeatWorld 多瓦片场景）。
+        // 两阶段都由 _processParseBatch 按同一时间预算跨帧推进。
         if (this._parsingTile) {
-            this._processTileBatch(timeStart, timeBudget);
+            this._processParseBatch(this._parsingTile, timeStart, timeBudget);
         }
         const queue = this._pendingParseQueue;
         while (queue.length && this._parseBudget > 0 && (performance.now() - timeStart) < timeBudget) {
@@ -932,14 +984,15 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
         const useDefault = layer.isDefaultRender();
         const { tiles } = this._requestingMVT[url];
         delete this._requestingMVT[url];
-        if (this._parsingTile && this._parsingTile.url === url) {
-            // 同 url 正在 per-tile 分片处理中（_requestingMVT[url] 刚被删除）。
-            // 把新数据放回等待队列并恢复 _requestingMVT 引用：待旧 entry 分片完成后，
-            // 由 _drainParseQueue 出队重新解析并 onTileLoad 覆盖瓦片内容；
-            // 若直接解析会覆盖 _parsingTile，导致旧 entry 剩余瓦片永久丢失（瓦片不上屏）。
+        if (this._parsingTile) {
+            // 已有解析分片在进行中（_requestingMVT[url] 刚被删除）：恢复 _requestingMVT 引用
+            // 并把新数据挂入有界等待队列，待当前 entry 分片完成后由 _drainParseQueue 出队
+            // 重新解析并 onTileLoad 覆盖瓦片内容；若直接解析会覆盖 _parsingTile，导致旧
+            // entry 剩余 slot/tile 永久丢失（瓦片不上屏）。
+            // 原实现只对「同 url」做此保护；解析下沉后分片可跨帧（slot 阶段也可能持续数帧），
+            // 不同 url 直接覆盖 _parsingTile 的窗口被显著放大，故统一对所有 url 保护。
             this._requestingMVT[url] = { keys: {}, tiles };
-            this._pendingParseSet.add(url);
-            this._pendingParseQueue.push({ url, err, data });
+            this._enqueuePendingParse(url, err, data);
             return;
         }
         if (err) {
@@ -961,38 +1014,115 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
             return;
         }
 
-        let needCompile = false;
-        //restore features for plugin data
-        const features = data.features;
-        const layers = [];
-        for (let i = 0; i < data.data.length; i++) {
-            const pluginData = data.data[i]; // { data, featureIndex }
-            if (!pluginData || !pluginData.data || !pluginData.styledFeatures.length) {
-                continue;
-            }
-            const { isUpdated, layer } = this._parseTileData(0, i, pluginData, features, data.compactStore);
-            if (layer) {
-                layers.push(layer);
-            }
-            if (isUpdated) {
-                needCompile = isUpdated;
-            }
-        }
-        //iterate plugins
-        for (let i = 0; i < data.featureData.length; i++) {
-            const pluginData = data.featureData[i]; // { data, featureIndex }
-            if (!pluginData || !pluginData.data || !pluginData.styledFeatures.length) {
-                continue;
-            }
-            this._parseTileData(1, i, pluginData, features, data.compactStore);
-        }
+        // 【性能·架构】解析下沉：原先在此处的两个同步 for 循环（data.data 原生几何 slot /
+        // data.featureData 插件 slot）整块执行，单个 postMessage 回调内不可中断，海量要素
+        // 时一次可达数百 ms（对应火焰图 t2.receive → _parseMVTData 的自耗时）。现改为
+        // 「跨帧可恢复的两阶段分片」：slot 解析（阶段一）与 per-tile 处理（阶段二）共用同一
+        // entry 与 _drainParseQueue 的时间预算，逐 slot / 逐 tile 推进，避免长任务。
+        this._parsingTile = {
+            phase: 0,
+            url,
+            data,
+            tiles,
+            useDefault,
+            // features 是 data.features 的引用：slot 解析阶段用它做 convertToPainterFeatures，
+            // 收尾（_finalizeParsedSlots）时 delete data.features，故需提前持有引用。
+            parsedFeatures: data.features,
+            // 阶段一的游标：0 ~ (data.data.length + data.featureData.length)
+            slotIndex: 0,
+            layers: [],
+            needCompile: false,
+            // 阶段二的游标
+            tileIndex: 0,
+            // 记录分片开始时间，供 _drainParseQueue 的超时兜底判断
+            startTime: performance.now()
+        };
+        this._processParseBatch(this._parsingTile, timeStart, timeBudget);
+    }
 
+    /**
+     * 解析分片推进器：把 _parseMVTData 的同步解析块拆成跨帧可恢复的两阶段。
+     *
+     * 阶段一（entry.phase === 0，slot 解析）：逐 slot 对 data.data（原生几何）与
+     *   data.featureData（插件）调用 _parseTileData（内部 convertToPainterFeatures +
+     *   属性驻留），每帧在时间预算内处理若干 slot，剩余下帧继续；slot 全部完成后
+     *   调用 _finalizeParsedSlots 收尾并转入阶段二。
+     * 阶段二（entry.phase === 1，per-tile）：复用已有的 _processTileBatch 时间片。
+     *
+     * 收敛保证：每次调用至少处理一个 slot（或完成「slot 处理完→阶段切换」，或由
+     * _processTileBatch 保证至少一个 tile），与 _processTileBatch 的 processedInCall
+     * 语义一致，避免时间预算耗尽时空转导致 partial.parsing 长期为 true。
+     */
+    _processParseBatch(entry, timeStart, timeBudget) {
+        if (!entry) {
+            return;
+        }
+        const data = entry.data;
+        const features = entry.parsedFeatures;
+        if (entry.phase === 0) {
+            // 把 data.data（原生几何）与 data.featureData（插件）两个数组视作一段连续的
+            // slot 序列，用 slotIndex 统一推进：slotIndex < nativeCount 落在 data.data，
+            // 否则落在 data.featureData。这样既保持了原实现"先全部原生几何、再全部插件"
+            // 的处理顺序与每个 _parseTileData 的 (styleType, i) 取值，又避免了不可中断的
+            // 整块循环。
+            const nativeCount = data.data.length;
+            const total = nativeCount + data.featureData.length;
+            let processedInCall = 0;
+            while (entry.slotIndex < total) {
+                if (processedInCall > 0 && timeBudget > 0 && performance.now() - timeStart >= timeBudget) {
+                    // 本帧时间预算耗尽：保留 entry 状态（slotIndex 已推进），
+                    // 下帧由 _drainParseQueue 继续；主动唤醒下一帧以免地图静止时无法收敛。
+                    this.setToRedraw();
+                    return;
+                }
+                const s = entry.slotIndex++;
+                processedInCall++;
+                const styleType = s < nativeCount ? 0 : 1;
+                const i = styleType === 0 ? s : s - nativeCount;
+                const pluginData = styleType === 0 ? data.data[i] : data.featureData[i]; // { data, featureIndex }
+                if (!pluginData || !pluginData.data || !pluginData.styledFeatures.length) {
+                    continue;
+                }
+                if (styleType === 0) {
+                    const { isUpdated, layer } = this._parseTileData(0, i, pluginData, features, data.compactStore);
+                    if (layer) {
+                        entry.layers.push(layer);
+                    }
+                    if (isUpdated) {
+                        entry.needCompile = true;
+                    }
+                } else {
+                    // 与原实现一致：featureData（插件）slot 的返回值不参与 needCompile/layers 累积。
+                    this._parseTileData(1, i, pluginData, features, data.compactStore);
+                }
+            }
+            // slot 全部解析完成：收尾（与旧实现 slot 循环之后的逻辑逐行等价）并转入阶段二
+            this._finalizeParsedSlots(entry);
+            entry.phase = 1;
+        }
+        // 阶段二：per-tile 处理（copyTileData 深拷贝 + features wrapper 遍历 + onTileLoad
+        // 几何构建），单个 url 可能对应多个 tile（repeatWorld），由 _processTileBatch 分片。
+        this._processTileBatch(timeStart, timeBudget);
+    }
+
+    /**
+     * slot 解析阶段收尾：与旧 _parseMVTData 在 slot 循环之后、_parsingTile 创建之前的
+     * 逻辑逐行等价，保证 partial / _pendingPointData / data.layers 的时序约定不变：
+     *  - needCompile → layer._compileStyle()；
+     *  - schema / _memSize / partial 登记；
+     *  - data.layers 必须先于 _mergePointData 赋值；
+     *  - partial 阶段不做 compaction（点 slot 未到达，避免索引错位）；
+     *  - delete data.features 前 features 已被 slot 解析使用完毕。
+     */
+    _finalizeParsedSlots(entry) {
+        const { url, data, tiles, layers, needCompile, useDefault } = entry;
+        const layer = this.layer;
         if (needCompile) {
             layer._compileStyle();
         }
 
         const tileZoom = tiles[0].z;
-        const schema = this.layer.getDataSchema(tileZoom);
+        const schema = layer.getDataSchema(tileZoom);
         this._updateSchema(schema, data.schema);
 
         // 标注瓦片真实内存占用（transferred buffers + parsed features），
@@ -1012,7 +1142,7 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
             // parsing 标记：per-tile 分片尚未全部完成时置 true，_mergePointData 见该标记
             // 会把 pointOnly 数据暂存 _pendingPointData，待 _processTileBatch 全部完成后
             // 再合并，避免 merge 只同步到已处理的瓦片而漏掉后续瓦片。
-            this._partialTileData[url] = { data, tiles, features, tileDatas: [], tileInfos: [], parsing: true };
+            this._partialTileData[url] = { data, tiles, features: entry.parsedFeatures, tileDatas: [], tileInfos: [], parsing: true };
         }
         // data.features会在_parseTileData方法中被转化为 { [key_idx]: fea, .... } 的形式
         delete data.features;
@@ -1045,40 +1175,19 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
             delete this._pendingPointData[url];
             this._mergePointData(url, pendingPoint);
         }
-        // 【性能】per-tile 处理（copyTileData 深拷贝 + features wrapper 遍历 + onTileLoad
-        // 几何构建）是主线程解析的主要耗时点，且单个 url 可能对应多个 tile（repeatWorld）。
-        // 拆分为可恢复分片：每帧在时间预算内处理若干 tile，剩余下帧继续，
-        // 避免一次回调把主线程卡住数百毫秒（长任务/rAF 超时）。
-        this._parsingTile = {
-            url,
-            data,
-            tiles,
-            parsedFeatures: features,
-            tileIndex: 0,
-            // 记录分片开始时间，供 _drainParseQueue 的超时兜底判断
-            startTime: performance.now()
-        };
-        this._processTileBatch(timeStart, timeBudget);
     }
 
     // 超时兜底：强制结束长时间未完成的分片，解除 partial.parsing 并合并暂存的点要素，
-    // 避免永久阻塞（正常路径下 _processTileBatch 的收敛保证不会走到这里）。
+    // 避免永久阻塞（正常路径下 _processParseBatch / _processTileBatch 的收敛保证不会走到这里）。
     _finalizeTimedOutParsingTile() {
         const entry = this._parsingTile;
         if (!entry) {
             return;
         }
-        const { url } = entry;
-        this._parsingTile = null;
-        const partial = this._partialTileData[url];
-        if (partial) {
-            partial.parsing = false;
-        }
-        const pendingPoint = this._pendingPointData[url];
-        if (pendingPoint) {
-            delete this._pendingPointData[url];
-            this._mergePointData(url, pendingPoint);
-        }
+        // 时间预算置 0：_processParseBatch / _processTileBatch 的中断条件（timeBudget > 0）
+        // 恒为假，于是把剩余 slot 与剩余 tile 全部一次性处理完，保证 partial.parsing 解除、
+        // 暂存点要素合并、_parsingTile 清空，渲染循环收敛。作为最后兜底（正常路径不会触发）。
+        this._processParseBatch(entry, performance.now(), 0);
     }
 
     _processTileBatch(timeStart, timeBudget) {
@@ -1782,8 +1891,8 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
         // 视口内瓦片数 / 加载中瓦片数，用于后续判定动画型 plugin 的 redraw 是否可以被抑制。
         // Track the counts of tiles currently in view vs still loading — used later to decide if we can suppress
         // line/text/icon plugin redraws while the tile set hasn't fully settled.
-        const tilesInViewCount = this.tilesInView ? Object.keys(this.tilesInView).length : 0;
-        const tilesLoadingCount = this.tilesLoading ? Object.keys(this.tilesLoading).length : 0;
+        const tilesInViewCount = countKeys(this.tilesInView);
+        const tilesLoadingCount = countKeys(this.tilesLoading);
         // 同一图层的所有 painter 共享同一组 stencil tiles（this._stencilTiles），
         // 且 tileInfo.stencilRef 由最后一次 _drawTileStencil 写入、mesh 的 stencilRef 为懒读取，
         // 因此 stencil 方案（isUniqueStencilRefPerTile 相同）一致的 painter 可以复用同一次 stencil 渲染，

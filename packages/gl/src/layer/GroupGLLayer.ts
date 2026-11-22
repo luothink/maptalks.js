@@ -1,7 +1,7 @@
 import * as maptalks from 'maptalks';
 import Renderer from './GroupGLLayerRenderer';
 import { vec3 } from 'gl-matrix';
-import { isNil, extend } from './util/util';
+import { isNil, extend, normalizeColor } from './util/util';
 import TerrainLayer from './terrain/TerrainLayer';
 import RayCaster from './raycaster/RayCaster';
 import Mask from './mask/Mask';
@@ -40,6 +40,18 @@ import { LayerJSONType } from 'maptalks';
  */
 const __tier = (maptalks.GlobalConfig && maptalks.GlobalConfig.__platformTier) || 'desktop-mid';
 const __isLow = __tier === 'desktop-low' || __tier === 'mobile-low';
+
+/**
+ * Duration (ms) of the terrain enable/disable transition.
+ * Disabling fades the terrain opacity 1 → 0 before destroying the terrain layer;
+ * enabling fades 0 → 1 once the terrain has rendered its first frame.
+ * This avoids the abrupt "map turns white then tiles pop in" artifact and
+ * mirrors the smooth terrain transitions of maplibre / cesium.
+ * 地形开关过渡时长（毫秒）。关闭时先淡出（1 → 0）再销毁地形图层，开启时在地形首帧
+ * 渲染完成后淡入（0 → 1）。避免"地图突然变白、再慢慢贴图"的突兀感，与 maplibre /
+ * cesium 的平滑地形过渡保持一致。
+ */
+const TERRAIN_FADE_DURATION = 300;
 
 const options: GroupGLLayerOptions = {
     renderer : 'gl',
@@ -120,6 +132,10 @@ export default class GroupGLLayer extends maptalks.Layer {
     //@internal
     _terrainLayer: TerrainLayer
     //@internal
+    _terrainFade: { start: number, duration: number, from: number, to: number }
+    //@internal
+    _terrainReady: boolean
+    //@internal
     _meterToGLPoint: number
     isGroupGLLayer: true
 
@@ -161,6 +177,22 @@ export default class GroupGLLayer extends maptalks.Layer {
 
     getSceneConfig(): GroupGLLayerSceneConfig {
         return JSON.parse(JSON.stringify(this._getSceneConfig()));
+    }
+
+    /**
+     * 解析 GroupGLLayer 的可配置底色（backgroundColor），返回设备清屏所需的
+     * 0-1 归一化 RGBA 数组；未配置时返回 null（保持透明，行为与旧版本一致）。
+     * Resolve the optional GroupGLLayer backgroundColor into a normalized 0-1 RGBA
+     * array for the device clear color; returns null when unset (stays transparent,
+     * identical to the previous behaviour).
+     * @internal
+     */
+    _getBackgroundColor(): number[] | null {
+        const color = this.options.backgroundColor;
+        if (isNil(color)) {
+            return null;
+        }
+        return normalizeColor([], color as any);
     }
 
     //@internal
@@ -593,11 +625,20 @@ export default class GroupGLLayer extends maptalks.Layer {
         if (renderer) {
             renderer.setToRedraw();
         }
+        // 任何显式的地形变更都取消进行中的淡变，由后续逻辑决定是淡入还是淡出
+        // Any explicit terrain change cancels a running fade; later logic decides in/out.
+        delete this._terrainFade;
         const info = this.options['terrain'];
         if (this._terrainLayer) {
             const terrainLayer = this._terrainLayer as any;
             const options = terrainLayer.options;
             if (!info || options.urlTemplate !== info.urlTemplate || options.spatialReference !== info.spatialReference) {
+                if (!info && this._terrainReady && terrainLayer.options.opacity > 0) {
+                    // 仅淡出已经显示的地形；尚未就绪时直接移除，避免无意义的等待。
+                    // Disable terrain: fade out first, destroy after the fade finishes
+                    this._startTerrainFade(terrainLayer.options.opacity, 0);
+                    return this;
+                }
                 this._removeTerrainLayer();
             } else {
                 for (const p in info) {
@@ -607,6 +648,12 @@ export default class GroupGLLayer extends maptalks.Layer {
                         terrainLayer.config(p, info[p]);
                     }
                 }
+                // 重新开启同一份地形时，若当前透明度低于目标值则淡入回来
+                // Re-enabling the same terrain: fade back in when below target opacity
+                const target = this._getTerrainTargetOpacity();
+                if (terrainLayer.options.opacity < target - 1e-3) {
+                    this._startTerrainFade(terrainLayer.options.opacity, target);
+                }
                 return this;
             }
         }
@@ -615,9 +662,16 @@ export default class GroupGLLayer extends maptalks.Layer {
             return this;
         }
         this._terrainLayer = new TerrainLayer('__terrain_in_group', info);
-        this._updateTerrainSkinLayers();
         const terrainLayer = this._terrainLayer as any;
+        // 必须在绑定蒙皮和加入渲染管线前设置：Layer.isVisible() 会把 opacity=0
+        // 视为不可见，而默认 opacity=1 又会让底图在首帧被跳过。极小非零值既允许
+        // 地形后台预加载，也能保持平面底图连续显示。
+        this._terrainReady = false;
+        terrainLayer._terrainTransitioning = true;
+        terrainLayer.config('opacity', 0.001);
+        this._updateTerrainSkinLayers();
         terrainLayer.on('tileload', this._onTerrainTileLoad, this);
+        terrainLayer.on('terrainreadyandrender', this._onTerrainReadyAndRender, this);
         this._prepareLayer(terrainLayer);
         const masks = info.masks;
         if (masks && masks.length) {
@@ -627,6 +681,86 @@ export default class GroupGLLayer extends maptalks.Layer {
         }
         this.fire('terrainlayercreated');
         return this;
+    }
+
+    //@internal
+    _getTerrainTargetOpacity(): number {
+        const info = this.options['terrain'];
+        return info && !isNil(info.opacity) ? info.opacity : 1;
+    }
+
+    //@internal
+    _setTerrainOpacity(opacity: number) {
+        if (this._terrainLayer) {
+            (this._terrainLayer as any).config('opacity', opacity);
+        }
+    }
+
+    //@internal
+    _startTerrainFade(from: number, to: number) {
+        if (!this._terrainLayer) {
+            return;
+        }
+        const terrainLayer = this._terrainLayer as any;
+        const renderer = (this as any).getRenderer();
+        if (TERRAIN_FADE_DURATION <= 0 || Math.abs(to - from) < 1e-3) {
+            terrainLayer._terrainTransitioning = false;
+            this._setTerrainOpacity(to);
+            if (to <= 0) {
+                this._removeTerrainLayer();
+            }
+            return;
+        }
+        terrainLayer._terrainTransitioning = true;
+        this._terrainFade = {
+            start: maptalks.Util.now(),
+            duration: TERRAIN_FADE_DURATION,
+            from,
+            to
+        };
+        this._setTerrainOpacity(from);
+        if (renderer) {
+            renderer.setToRedraw();
+        }
+    }
+
+    //@internal
+    _updateTerrainFade(): boolean {
+        const fade = this._terrainFade;
+        if (!fade || !this._terrainLayer) {
+            return false;
+        }
+        const t = Math.min(1, Math.max(0, (maptalks.Util.now() - fade.start) / fade.duration));
+        // smoothstep 缓动，两端速度趋零，观感更自然
+        // smoothstep easing: zero velocity at both ends for a natural look
+        const eased = t * t * (3 - 2 * t);
+        this._setTerrainOpacity(fade.from + (fade.to - fade.from) * eased);
+        const renderer = (this as any).getRenderer();
+        if (renderer) {
+            renderer.setToRedraw();
+        }
+        if (t >= 1) {
+            delete this._terrainFade;
+            (this._terrainLayer as any)._terrainTransitioning = false;
+            this._setTerrainOpacity(fade.to);
+            if (fade.to <= 0) {
+                this._removeTerrainLayer();
+            }
+        }
+        return true;
+    }
+
+    //@internal
+    _onTerrainReadyAndRender() {
+        if (this._terrainReady) {
+            return;
+        }
+        this._terrainReady = true;
+        const target = this._getTerrainTargetOpacity();
+        const current = this._terrainLayer ? (this._terrainLayer as any).options.opacity : 0;
+        if (current < target - 1e-3 && !this._terrainFade) {
+            this._startTerrainFade(current, target);
+        }
     }
 
     queryTerrain(coord: maptalks.Coordinate, out: QueryHitResult): QueryHitResult {
@@ -737,18 +871,33 @@ export default class GroupGLLayer extends maptalks.Layer {
                     skinLayers.push(layers[i]);
                     continue;
                 }
-                const getTilesFn = layer.getTiles;
-                layer.getTiles = (...args) => {
-                    // debugger
-                    if (!layer.options['awareOfTerrain'] || !isTerrainAvailable()) {
-                        return getTilesFn.call(layer, ...args);
-                    }
-                    return this._terrainLayer && this._terrainLayer.getSkinTiles(layer);
-                };
+                // 注意：不再覆盖 getTiles。
+                // 原实现将 getTiles 替换为 getSkinTiles，但地形瓦片 zoom 与图层自然 zoom
+                // 可能不同（如地形 maxAvailableZoom=14、图层 maxAvailableZoom=18），
+                // 切换地形时瓦片集合完全改变 → 缓存全部失效 → 重新下载 → 白屏 + 逐块加载。
+                // 现在始终使用图层原始 getTiles（自然瓦片），底图连续可见；
+                // 地形蒙皮所需的瓦片由 TerrainLayerRenderer._prepareChildTerrainSkin 按需加载。
+                // NOTE: getTiles is no longer overridden. The original implementation swapped
+                // getTiles for getSkinTiles, but terrain tile zoom can differ from the layer's
+                // natural zoom (e.g. terrain maxAvailableZoom=14 vs layer maxAvailableZoom=18).
+                // Toggling terrain then changes the entire tile set → cache invalidation →
+                // re-download → white flash + visible per-tile loading.
+                // We now always use the layer's original getTiles (natural tiles) so the base
+                // map stays continuous; tiles needed for the terrain skin are loaded on demand
+                // in TerrainLayerRenderer._prepareChildTerrainSkin.
                 // 重载原有的drawTile方法
                 // 如果renderer定义了drawTileOnTerrain，则代替原有的drawTile，否则用空方法代替
                 const drawTileFn = renderer.drawTile;
                 if (renderer.drawTileOnTerrain) {
+                    // VectorTileLayer 等有 drawTileOnTerrain 的图层：
+                    // 保留原 getTiles→getSkinTiles 覆盖，地形蒙皮纹理依赖该瓦片集合。
+                    const getTilesFn = layer.getTiles;
+                    layer.getTiles = (...args) => {
+                        if (!layer.options['awareOfTerrain'] || !isTerrainAvailable()) {
+                            return getTilesFn.call(layer, ...args);
+                        }
+                        return this._terrainLayer && this._terrainLayer.getSkinTiles(layer);
+                    };
                     renderer.drawTile = (...args) => {
                         if (!layer.options['awareOfTerrain'] || !isTerrainAvailable()) {
                             return drawTileFn.call(renderer, ...args);
@@ -756,10 +905,34 @@ export default class GroupGLLayer extends maptalks.Layer {
                         return renderer.drawTileOnTerrain(...args);
                     };
                 } else {
+                    // 栅格 TileLayer 等没有 drawTileOnTerrain 的蒙皮图层：
+                    // 不再覆盖 getTiles，始终使用图层原始瓦片（避免切换地形时瓦片集合变化导致白屏/重载）。
+                    // 地形蒙皮瓦片由 TerrainLayerRenderer._prepareChildTerrainSkin 按需加载。
+                    // 始终绘制底图，透明度随地形 opacity 反向衰减，与地形蒙皮交叉淡变。
+                    // 地形完全淡入（opacity>=1）后底图透明度为 0，避免重复绘制。
+                    // 由于淡入在 terrainreadyandrender（蒙皮就绪）后才启动，
+                    // opacity=1 时蒙皮一定就绪，不会出现底图不可见又无蒙皮的白屏。
+                    // For skin layers without drawTileOnTerrain (e.g. raster TileLayer):
+                    // getTiles is NOT overridden — the layer always uses its natural tiles so
+                    // toggling terrain never changes the tile set (no white flash / reload).
+                    // Terrain skin tiles are loaded on demand in _prepareChildTerrainSkin.
+                    // The base map is always drawn with opacity fading inversely to terrain
+                    // opacity, cross-fading with the draped terrain skin.
                     renderer.drawTile = (...args) => {
                         if (!layer.options['awareOfTerrain'] || !isTerrainAvailable()) {
                             return drawTileFn.call(renderer, ...args);
                         }
+                        const terrainLayer = this._terrainLayer as any;
+                        const terrainOpacity = terrainLayer && !isNil(terrainLayer.options.opacity) ? terrainLayer.options.opacity : 1;
+                        if (terrainOpacity >= 1 - 1e-3) {
+                            return;
+                        }
+                        const originalOpacity = layer.options.opacity;
+                        const baseOpacity = originalOpacity == null ? 1 : originalOpacity;
+                        layer.options.opacity = baseOpacity * (1 - terrainOpacity);
+                        const result = drawTileFn.call(renderer, ...args);
+                        layer.options.opacity = originalOpacity;
+                        return result;
                     };
                 }
                 // skinLayer的deleteTile交由TerrainLayerRenderer.deleteTile中手动执行
@@ -789,8 +962,15 @@ export default class GroupGLLayer extends maptalks.Layer {
             if (renderer.setTerrainHelper) {
                 renderer.setTerrainHelper(null);
             }
-            if (renderer.clear) {
-                renderer.clear();
+            // 不再清空瓦片缓存：renderer.clear() 会触发 clearTileCaches()，
+            // 导致底图瓦片被整体丢弃并重新下载，表现为"地图先变白、再慢慢贴图"。
+            // 关闭地形时直接复用已有瓦片缓存即可保证底图连续。
+            // Do NOT clear tile caches here: renderer.clear() triggers
+            // clearTileCaches(), dropping all base-map tiles and forcing a
+            // re-download — the "map turns white then tiles pop in" artifact.
+            // Reusing the existing cache keeps the base map continuous.
+            if (renderer.setToRedraw) {
+                renderer.setToRedraw();
             }
             delete renderer.drawTile;
             delete renderer.deleteTile;
@@ -823,9 +1003,19 @@ export default class GroupGLLayer extends maptalks.Layer {
         if (this._terrainLayer) {
             const layer = this._terrainLayer as any;
             layer.off('tileload', this._onTerrainTileLoad, this);
+            layer.off('terrainreadyandrender', this._onTerrainReadyAndRender, this);
             this._unbindChildListeners(layer);
             this._terrainLayer['_doRemove']();
             delete this._terrainLayer;
+            delete this._terrainFade;
+            this._terrainReady = false;
+            // 恢复蒙皮图层的正常绘制（复用已有瓦片缓存，不清空）
+            // Restore normal drawing of skin layers (reuse existing tile caches)
+            this._resetTerrainSkinLayers();
+            const renderer = (this as any).getRenderer();
+            if (renderer) {
+                renderer.setToRedraw();
+            }
             this.fire('terrainlayerremoved');
         }
     }
@@ -907,6 +1097,9 @@ export type TerrainOptions = {
     blendSrc?: BlendingFunction,
     blendDst?: BlendingFunction,
     material?: object,
+    // 地形整体透明度（0-1），开启/关闭时会围绕该值做淡入淡出
+    // Terrain overall opacity (0-1); the enable/disable transition fades around it.
+    opacity?: number,
     masks?: Mask[]
 }
 
@@ -935,6 +1128,13 @@ export type GroupGLLayerOptions = {
     multiSamples?: number,
     forceRedrawPerFrame?: boolean,
     sceneConfig?: GroupGLLayerSceneConfig,
+    // 场景底色，降低子图层透明度时透出的颜色（替代页面白底，消除"泛白"）。
+    // 支持 CSS 颜色字符串，或 0-1 归一化的 [r,g,b,a] 数组；默认不设置（保持透明）。
+    // Scene background color revealed when child layers are semi-transparent
+    // (replaces the page's white backface, removing the "washed-out" look).
+    // Accepts a CSS color string or a normalized 0-1 [r,g,b,a] array.
+    // Unset by default (stays transparent).
+    backgroundColor?: string | number[],
     terrain?: TerrainOptions
 };
 

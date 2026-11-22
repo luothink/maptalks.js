@@ -312,12 +312,19 @@ export default class Mesh {
     }
 
     setDefines(defines: ShaderDefines) {
-        const currentDefines = this._bakDefines || {};
+        const currentDefines = this._bakDefines;
         this._defines = defines;
-        const dirtyDefines = !!currentDefines !== !!defines || !equalDefine(currentDefines, defines);
-        if (dirtyDefines) {
-            delete this._commandKey;
+        if (currentDefines && equalDefine(currentDefines, defines)) {
+            // 【性能】定义集未变化时直接返回：_bakDefines 与 defines 已深度相等，
+            // 无需再复制一份快照。这消除了每帧、每个 mesh 上的一次对象分配
+            // （典型热路径：TerrainPainter.endFrame / MaskRendererMixin.updateMaskDefines
+            // 每帧对每个 mesh 调用 setDefines）。
+            // Defines unchanged → _bakDefines already deep-equals defines, so the
+            // per-call snapshot copy is skipped. Removes one object allocation per
+            // mesh per frame on hot paths such as mask-define updates.
+            return this;
         }
+        delete this._commandKey;
         this._bakDefines = extend({}, defines);
         return this;
     }
@@ -807,18 +814,28 @@ export default class Mesh {
 
 
 function equalDefine(obj0, obj1) {
-    if (!obj0 && !obj1) {
-        return true;
+    if (!obj0 || !obj1) {
+        return !obj0 && !obj1;
     }
-    const props0 = Object.getOwnPropertyNames(obj0);
-    const props1 = Object.getOwnPropertyNames(obj1);
-    if (props0.length !== props1.length) {
-        return false;
-    }
-    for (let i = 0; i < props0.length; i++) {
-        if (obj0[props0[i]] !== obj1[props0[i]]) {
+    // 【性能】用 for-in + hasOwn 计数比较，避免 Object.getOwnPropertyNames
+    // 每次调用分配两个属性名数组。setDefines 在每帧每个 mesh 上都会被调用，
+    // 这里的数组分配是持续的 GC 压力来源。
+    // Allocation-free comparison: for-in with hasOwn counting instead of
+    // Object.getOwnPropertyNames (which allocated two arrays per call).
+    // setDefines runs per mesh per frame, so this allocation mattered.
+    // Shader defines 都是普通对象字面量，无继承的可枚举属性，语义等价。
+    let count0 = 0;
+    for (const k in obj0) {
+        if (!hasOwn(obj1, k) || obj0[k] !== obj1[k]) {
             return false;
         }
+        count0++;
     }
-    return true;
+    let count1 = 0;
+    for (const k in obj1) {
+        if (hasOwn(obj1, k)) {
+            count1++;
+        }
+    }
+    return count0 === count1;
 }

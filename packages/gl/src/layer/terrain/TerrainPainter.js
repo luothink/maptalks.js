@@ -27,6 +27,12 @@ class TerrainPainter {
             data: pixels
         });
         this._resLoader = new reshader.ResourceLoader(this._emptyTileTexture);
+        // 【性能】本帧被绘制到的 mesh 集合（复用，避免每帧分配）。
+        // 用于把 _leafScene 从"每帧 clear + 全量重加"改为"保留式"：只有在本帧
+        // 真正被 addTerrainImage 标记过的 mesh 才保留，其余在 endFrame 前剔除。
+        // 这样场景成员不变时不会每帧 dirty / 重建 opaque/transparent 数组 / 重排序。
+        // Retained-scene bookkeeping: the set of meshes actually drawn this frame.
+        this._frameMeshSeen = new Set();
         this._createEmptyTerrainGeo();
     }
 
@@ -57,7 +63,38 @@ class TerrainPainter {
             delete defines['HAS_COLORS'];
         }
         this.shader.shaderDefines = defines;
-        this._leafScene.clear();
+        // 【性能】不再每帧 clear() 整个 scene：改为开始记录本帧可见 mesh，
+        // 未在本帧被标记的 mesh 会在 endFrame 前被剔除（保留式场景）。
+        // 参考 mapbox-gl / maplibre-gl 的 retain/update 机制：场景成员不变时不
+        // 重复重建数组、不重排序。原实现每帧 clear + 全量 addMesh 会让
+        // Scene 每帧 dirty，持续分配 opaque/transparent 数组并重排。
+        // Retained scene: begin a new frame by clearing only the "seen" set.
+        this._frameMeshSeen.clear();
+    }
+
+    // 【性能】把 mesh 加入本帧可见集合 + 场景（幂等）。替代直接 _leafScene.addMesh。
+    // Mark a mesh as drawn this frame and ensure it is in the scene (idempotent).
+    _addFrameMesh(mesh) {
+        this._frameMeshSeen.add(mesh);
+        this._leafScene.addMesh(mesh);
+        return mesh;
+    }
+
+    // 【性能】剔除本帧未被标记的 mesh（瓦片已移除/不可见）。仅在确有陈旧 mesh 时
+    // 才分配临时数组。Remove meshes that were not drawn this frame.
+    _pruneUnseenMeshes() {
+        const scene = this._leafScene;
+        const meshes = scene.getMeshes();
+        const seen = this._frameMeshSeen;
+        let stale = null;
+        for (let i = 0, len = meshes.length; i < len; i++) {
+            if (!seen.has(meshes[i])) {
+                (stale || (stale = [])).push(meshes[i]);
+            }
+        }
+        if (stale) {
+            scene.removeMesh(stale);
+        }
     }
 
     createTerrainMesh(tileInfo, terrainImage) {
@@ -182,11 +219,13 @@ class TerrainPainter {
             // const { skirtOffset, skirtCount } = mesh.properties;
             // mesh.geometry.setDrawOffset(skirtOffset);
             // mesh.geometry.setDrawCount(skirtCount);
-            this._leafScene.addMesh(mesh);
+            this._addFrameMesh(mesh);
         }
     }
 
     endFrame(context) {
+        // 【性能】先剔除本帧未被绘制到的 mesh（保留式场景），再做 mask defines 与渲染。
+        this._pruneUnseenMeshes();
         this.updateIBLDefines(this.shader);
         let renderCount = 0;
 
@@ -195,9 +234,12 @@ class TerrainPainter {
         const fbo = this._getRenderFBO(context);
         this.shader.filter = context && context.sceneFilter;
         ContextUtil.setIncludeUniformValues(uniforms, context);
-        this._leafScene.getMeshes().forEach((mesh) => {
-            this._updateMaskDefines(mesh);
-        });
+        // 【性能】用普通 for 循环替代 getMeshes().forEach(closure)，避免每帧为回调分配闭包。
+        // Plain for-loop instead of getMeshes().forEach(closure) to avoid a per-frame closure allocation.
+        const meshes = this._leafScene.getMeshes();
+        for (let i = 0, len = meshes.length; i < len; i++) {
+            this._updateMaskDefines(meshes[i]);
+        }
         renderCount += this.renderer.render(this.shader, uniforms, this._leafScene, fbo);
         return renderCount;
     }
@@ -225,6 +267,12 @@ class TerrainPainter {
         if (!terrainMesh) {
             return;
         }
+        // 【性能】保留式场景下，mesh 被 dispose 前必须先从 scene 中移除，
+        // 否则同一帧内 endFrame 渲染会访问已销毁的 geometry/纹理。
+        // Retained scene: drop the mesh from the scene before disposing it, so the
+        // frame-end render never touches a disposed geometry/texture.
+        this._leafScene.removeMesh(terrainMesh);
+        this._frameMeshSeen.delete(terrainMesh);
         const geo = terrainMesh.geometry;
         terrainMesh.dispose();
         if (geo !== this._emptyTerrainGeometry) {
@@ -285,7 +333,8 @@ class TerrainPainter {
                 enable: true,
                 mask: () => {
                     const depthMask = this.layer.options['depthMask'];
-                    return !!depthMask;
+                    // 过渡期间透明地形不能写深度，否则会提前遮挡仍在显示的平面底图。
+                    return !!depthMask && !this.layer._terrainTransitioning;
                 },
                 func: this.layer.options['depthFunc'] || '<='
                 // func: (_, props) => {

@@ -21,6 +21,10 @@ const EMPTY_ARRAY = [];
 // 缩放过渡期间（isZooming）仍保留旧 zoom 背景瓦片，不执行以上清理以免画面闪空。
 const STALE_FRAME_LIMIT = 60;
 const MAX_RETAINED_TILE_MESHES = 256;
+// 陈旧 mesh 扫描的帧间隔。相邻帧的"本帧已绘制集合"在相机静止时完全相同、在交互时
+// 也只是缓慢变化，因此每帧全量扫描 frameCache 是重复劳动；按固定帧间隔节流后，
+// 该项开销被摊薄到 1/N，而清理的时效性只滞后至多 N 帧（不可见 mesh，无观感影响）。
+const STALE_SCAN_FRAME_INTERVAL = 4;
 
 let meshUID = 1;
 /**
@@ -133,10 +137,13 @@ function createPainterPlugin(type, Painter) {
                     const renderer = context.layer && context.layer.getRenderer && context.layer.getRenderer();
                     const tilesLoadingCount = renderer && renderer.tilesLoading ? Object.keys(renderer.tilesLoading).length : 0;
                     const isStill = !isInteracting && !isMoving && !isZooming && tilesLoadingCount === 0;
-                    if (isStill) {
-                        this._removeStaleTileMeshes(context, true);
-                    } else if (!isZooming) {
-                        this._removeStaleTileMeshes(context, false);
+                    // 节流扫描：见 STALE_SCAN_FRAME_INTERVAL 的说明。
+                    if ((this._frameIndex || 0) % STALE_SCAN_FRAME_INTERVAL === 0) {
+                        if (isStill) {
+                            this._removeStaleTileMeshes(context, true);
+                        } else if (!isZooming) {
+                            this._removeStaleTileMeshes(context, false);
+                        }
                     }
                     this._paintedKeys = null;
                 }
@@ -181,8 +188,12 @@ function createPainterPlugin(type, Painter) {
             const staleBefore = currentFrame - STALE_FRAME_LIMIT;
 
             let total = 0;
-            const stale = [];
-            const pending = [];
+            // 复用临时数组：扫描在保留式场景下每次调用都会分配 stale/pending 两个数组，
+            // 改为挂在实例上复用，避免逐帧的短命数组分配与随之而来的 GC。
+            const stale = this._staleScratch || (this._staleScratch = []);
+            const pending = this._pendingScratch || (this._pendingScratch = []);
+            stale.length = 0;
+            pending.length = 0;
             for (const key in frameCache) {
                 total++;
                 if (paintedKeys && paintedKeys[key]) {

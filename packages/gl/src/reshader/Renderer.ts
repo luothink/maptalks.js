@@ -30,7 +30,9 @@ class Renderer {
         }
         let count = 0;
         if (scene) {
-            const { opaques, transparents } = scene.getSortedMeshes();
+            // 传入 device，使 Scene 能在不透明列表上按 render command 做合批聚类排序。
+            // Pass the device so the Scene can cluster opaques by render command for draw batching.
+            const { opaques, transparents } = scene.getSortedMeshes(this.device);
             if (opaques && opaques.length) {
                 count += shader.draw(this.device, opaques);
             }

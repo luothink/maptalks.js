@@ -20,6 +20,11 @@ const UNIFORM_TYPE = {
     array : 'array'
 };
 
+// 【性能】标记 props 上「本 shader 已安装 function 型 desc getter」的非枚举属性名。
+// A non-enumerable marker key recording that a shader already installed its
+// function-type desc getters on a props object.
+const DESC_APPLIED_KEY = '__descApplied';
+
 let uid = 0;
 
 const activeVarsCache = {};
@@ -46,6 +51,8 @@ export class GLShader {
     context: any;
     //@internal
     contextKeys: string;
+    //@internal
+    _descHandlers?: string[];
     name: string;
 
     constructor({ vert, frag, wgslVert, wgslFrag, uniforms, defines, extraCommandProps, name }) {
@@ -314,48 +321,85 @@ export class GLShader {
         //TODO 这里以前是extend2，需要明确改用extend后是否会有bug
         // const props = extend(meshProps, context);
         const uniforms = meshProps;
-        const desc = this.contextDesc;
-        for (const p in desc) {
-            if (!desc[p]) {
-                continue;
-            }
-            if (desc[p].type === 'array') {
+        // 【性能】只在首次调用时扫描一遍 contextDesc，预先筛出需要逐帧处理的
+        // array / function 型 desc；其余条目（null 或普通标量）每帧参与全表 for-in
+        // 纯属浪费。desc 在构造后不再变化，可安全缓存。
+        // Precompute the contextDesc entries needing per-frame handling (array /
+        // function types) once instead of for-in scanning the whole table each frame.
+        const handlers = this._descHandlers || this._createDescHandlers();
+        const handlerCount = handlers.length;
+        if (!handlerCount) {
+            return uniforms;
+        }
+        // 【性能】meshProps（Mesh#_realUniforms）在 mesh 未 dirty 时跨帧复用，因此
+        // function 型 desc 的 getter 只需安装一次。用非枚举标记记录本 shader 是否已
+        // 安装，避免每帧重复调用 Object.getOwnPropertyDescriptor（每次都会分配描述符对象）。
+        // The props object is reused across frames while the mesh is clean, so the
+        // function-type getters only need installing once; the marker skips the
+        // per-frame getOwnPropertyDescriptor descriptor allocation.
+        const applied = meshProps[DESC_APPLIED_KEY] === this;
+        for (let i = 0; i < handlerCount; i++) {
+            const p = handlers[i];
+            const d = this.contextDesc[p];
+            if (d.type === UNIFORM_TYPE.array) {
                 //an array uniform's value
-                const name = p, len = desc[p].length;
+                const name = p, count = d.length;
                 // change uniform value to the following form as regl requires:
                 // foo[0]: 'value'
                 // foo[1]: 'value'
                 // foo[2]: 'value'
                 let values = meshProps[p];
-                if (desc[p].fn) {
+                if (d.fn) {
                     // an array function
-                    values = desc[p].fn(null, meshProps);
+                    values = d.fn(null, meshProps);
                 }
                 if (!values) {
                     continue;
                 }
-                if (values.length !== len) {
-                    throw new Error(`${name} uniform's length is not ${len}`);
+                if (values.length !== count) {
+                    throw new Error(`${name} uniform's length is not ${count}`);
                 }
                 uniforms[name] = uniforms[name] || {};
-                for (let i = 0; i < len; i++) {
-                    uniforms[name][`${i}`] = values[i].getREGLTexture ? values[i].getREGLTexture(regl) : values[i];
+                for (let ii = 0; ii < count; ii++) {
+                    uniforms[name][`${ii}`] = values[ii].getREGLTexture ? values[ii].getREGLTexture(regl) : values[ii];
                 }
-            } else if (desc[p].type === 'function') {
-                if (!Object.getOwnPropertyDescriptor(uniforms, p)) {
+            } else if (d.type === UNIFORM_TYPE.function) {
+                if (!applied && !Object.getOwnPropertyDescriptor(uniforms, p)) {
                     Object.defineProperty(uniforms, p, {
                         configurable: false,
                         enumerable: true,
                         get: function () {
-                            return desc[p].fn(null, meshProps);
+                            return d.fn(null, meshProps);
                         }
                     });
                 }
 
             }
         }
+        if (!applied) {
+            Object.defineProperty(meshProps, DESC_APPLIED_KEY, {
+                value: this,
+                enumerable: false,
+                configurable: true,
+                writable: true
+            });
+        }
 
         return uniforms;
+    }
+
+    //@internal
+    _createDescHandlers(): string[] {
+        const handlers: string[] = [];
+        const desc = this.contextDesc;
+        for (const p in desc) {
+            const d = desc[p];
+            if (d && (d.type === UNIFORM_TYPE.array || d.type === UNIFORM_TYPE.function)) {
+                handlers.push(p);
+            }
+        }
+        this._descHandlers = handlers;
+        return handlers;
     }
 
     /**

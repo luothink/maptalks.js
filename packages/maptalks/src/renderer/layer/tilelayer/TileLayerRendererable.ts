@@ -32,6 +32,27 @@ const TEMP_POINT2 = new Point(0, 0);
 
 const EMPTY_ARRAY = [];
 
+/**
+ * 统计对象自有可枚举键数量，但不分配临时数组。
+ * Counts own enumerable keys without allocating an intermediate array.
+ *
+ * 背景：`Object.keys(x).length` 在每帧热路径（_drawTiles / _getTilesInCurrentFrame）中
+ * 会被调用多次，每次都会新建一个键数组（视口瓦片数十~上百项），形成持续的 GC 压力。
+ * 参考 mapbox-gl / maplibre-gl 的做法（热路径避免分配），改用 for-in 直接计数。
+ */
+function countKeys(obj: any): number {
+    if (!obj) {
+        return 0;
+    }
+    let count = 0;
+    for (const k in obj) {
+        if (Object.prototype.hasOwnProperty.call(obj, k)) {
+            count++;
+        }
+    }
+    return count;
+}
+
 // P0 修复：VT 缩小场景"旧要素暂留"。目标 zoom 与旧瓦片 z 的差距达到该阈值时，
 // 目标层级大概率无同源数据（如服务 z<=14 无数据），旧瓦片放大作背景只会造成
 // "简化图形/旧要素暂留"，且不存在"出图后消失"风险。此时不保留、不注入旧瓦片背景，
@@ -410,7 +431,9 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                 // 当前瓦片已请求之后才使用。
                 // 此前平移时优先加载父级瓦片，导致低分辨率回退瓦片
                 // 占满 loadingLimit 预算，实际视口瓦片反而空白（白屏）。
-                const allTiles = isFirstRender ? gridTiles : mergeArray(gridTiles, parents);
+                // 【性能】parents 为空（绝大多数稳定帧）时直接复用 gridTiles，
+                // 避免 mergeArray 每帧分配并拷贝一个瓦片数组（视口瓦片可达上百项）。
+                const allTiles = (isFirstRender || !parents.length) ? gridTiles : mergeArray(gridTiles, parents);
 
                 let placeholder;
                 if (allTiles.length) {
@@ -698,7 +721,7 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             // FPS 优化：当瓦片组成与上一帧相比无变化时，
             // 跳过重排序和快照分析。
             const map = this.getMap();
-            const tilesLoadingCount = this.tilesLoading ? Object.keys(this.tilesLoading).length : 0;
+            const tilesLoadingCount = countKeys(this.tilesLoading);
             const drawStateKey = (tiles ? tiles.length : 0) + '|' +
                 (parentTiles ? parentTiles.length : 0) + '|' +
                 (childTiles ? childTiles.length : 0) + '|' +
@@ -790,7 +813,7 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                 tiles && tiles.length &&
                 (((!parentTiles || !parentTiles.length) || preferSnapshotBackgroundOnZoom)) &&
                 (!childTiles || !childTiles.length) &&
-                this.tilesLoading && Object.keys(this.tilesLoading).length;
+                countKeys(this.tilesLoading);
             // During panning (not zoom), show retained/stale tiles from
             // the previous viewport as fallback while new tiles are loading. Without this,
             // fast panning results in large white gaps because old tiles are removed from
@@ -848,7 +871,16 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             const interactingOrVectorGrace = !!(map && map.isInteracting && map.isInteracting()) || inVectorGracePeriod;
             if ((noFrameTiles || partialCoverageRisk || panCoverageRisk || vectorZoomCoverageRisk) && interactingOrVectorGrace) {
                 const staleTiles = [];
-                const currentTileIds = new Set((tiles || []).map(tile => tile && tile.id).filter(Boolean));
+                // 【性能】直接循环构建 Set，避免 `.map().filter()` 每帧产生两个中间数组。
+                const currentTileIds = new Set();
+                if (tiles) {
+                    for (let ti = 0; ti < tiles.length; ti++) {
+                        const tid = tiles[ti] && tiles[ti].id;
+                        if (tid) {
+                            currentTileIds.add(tid);
+                        }
+                    }
+                }
                 const targetZoom = isNumber(this._tileZoom) ? this._tileZoom :
                     (tiles && tiles.length && tiles[0] && tiles[0].info ? tiles[0].info.z : undefined);
                 const zoomDirection = this._zoomTransitionDirection;
@@ -900,7 +932,11 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                     // 回退到 LRU tileCache，寻找与当前 zoom 相差 1 级以内的
                     // 额外旧瓦片来填补覆盖空隙。
                     if (panCoverageRisk && !zoomSnapshotActive && this.tileCache) {
-                        const staleSet = new Set(staleTiles.map(t => t.id));
+                        // 【性能】直接循环构建 Set，避免 `.map()` 分配中间数组。
+                        const staleSet = new Set();
+                        for (let si = 0; si < staleTiles.length; si++) {
+                            staleSet.add(staleTiles[si].id);
+                        }
                         const staleZoom = Math.round(isNumber(targetZoom) ? targetZoom :
                             (map && map.getZoom ? map.getZoom() : 0));
                         // Iterate tileCache entries that may have been recently visible
@@ -939,7 +975,7 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                     if (partialCoverageRisk) {
                         const currentTileCount = tiles ? tiles.length : 0;
                         const staleTileCount = childTiles.length;
-                        const loadingCount = this.tilesLoading ? Object.keys(this.tilesLoading).length : 0;
+                        const loadingCount = countKeys(this.tilesLoading);
                         const estimatedTargetTileCount = Math.max(
                             staleTileCount,
                             currentTileCount + loadingCount,
@@ -1035,33 +1071,12 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                 }
             }
             const currentTileCount = tiles ? tiles.length : 0;
-            // Pan progressive opacity: when panCoverageRisk indicates
-            // that stale tiles from the previous viewport were injected as gap fillers
-            // into the current tile set, fade new current tiles in gradually to smooth
-            // the transition and eliminate the jarring "pop-in" at the expanding edge.
-            // Unlike zoom's multi-stage progressive blending, pan blend is simpler:
-            // it only activates when coverage gaps exist and loading is active.
-            // 平移渐进透明度：当 panCoverageRisk 表明上一视口的
-            // 旧瓦片被注入当前瓦片集作为空隙填充时，将新的当前层瓦片逐渐淡入，
-            // 以平滑过渡并消除扩展边缘突兀的"弹出"。
-            // 与缩放的多阶段渐进混合不同，平移混合更简单：
-            // 仅在存在覆盖空隙且加载进行中时激活。
-            if (panCoverageRisk && currentTileCount > 0 && !deferCurrentTilesOnZoom) {
-                const isPanningOnly = map && map.isInteracting() &&
-                    !(map.isZooming && map.isZooming());
-                if (isPanningOnly && tilesLoadingCount > 0 &&
-                    missedTiles && missedTiles.length > 0) {
-                    // Coverage of new viewport tiles vs total needed:
-                    // fade starts at ~0.65 and approaches 1.0 as more tiles load.
-                    // 新视口瓦片覆盖率 vs 总需求量：
-                    // 淡入从约 0.65 开始，随瓦片加载逐渐趋近 1.0。
-                    const panCoverageRatio = Math.min(1, currentTileCount /
-                        (currentTileCount + missedTiles.length + tilesLoadingCount * 0.5));
-                    progressiveCurrentOpacity = Math.max(0.65,
-                        Math.min(0.92, 0.55 + panCoverageRatio * 0.4));
-                    progressiveReason = 'pan-progressive-blend';
-                }
-            }
+            // 平移时保持当前瓦片的整体透明度为 1，仅通过每块瓦片相对父级/旧瓦片的
+            // 淡入完成过渡。此前按覆盖率额外叠加 0.65～0.92 的全局透明度，会让不同
+            // 到达时间的瓦片形成明暗拼图，并在加载结束时突然跳变。
+            // Keep the current layer opaque as a whole while panning. Per-tile fading
+            // over parent/stale tiles provides the transition; an additional coverage
+            // based opacity creates a patchwork of different brightness levels.
             const zoomingOutWithSnapshot = !!(
                 map && map.isZooming && map.isZooming() &&
                 isRasterTileLayer &&
@@ -1087,7 +1102,7 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                         this._pickDominantZoomTiles(backgroundParentSource).tiles
                 ) :
                 backgroundParentSource;
-            const backgroundLoadingCount = this.tilesLoading ? Object.keys(this.tilesLoading).length : 0;
+            const backgroundLoadingCount = countKeys(this.tilesLoading);
             const backgroundEstimatedTargetTileCount = Math.max(
                 childTiles ? childTiles.length : 0,
                 currentTileCount + backgroundLoadingCount,
@@ -1214,19 +1229,28 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                 }
             }
 
-            // ---- Raster-layer settle (unchanged) ----
-            // ---- 栅格图层 settle（保持不变） ----
+            // ---- Raster-layer settle (single monotonic decay) ----
+            // ---- 栅格图层 settle（单次单调衰减） ----
             if (progressiveReason === 'zoom-settling-blend' && hasProgressiveBackground) {
-                if (!this._backgroundSettleUntil || this._backgroundSettleUntil <= nowTs) {
+                if (!this._backgroundSettleStart) {
                     this._backgroundSettleStart = nowTs;
                     this._backgroundSettleUntil = nowTs + 120;
                 }
+                // NOTE: the timer is intentionally NOT reset once expired.
+                // Previously it was re-armed every 120 ms, so the background opacity
+                // decayed 0.72 → 0 and then jumped straight back to 0.72, producing
+                // the periodic sawtooth "flicker" during zoom. Now the opacity decays
+                // once and holds at 0 until the settle condition stops being met.
+                // 注意：计时器到期后刻意不重置。此前每 120ms 重新计时，
+                // 导致背景透明度 0.72 → 0 后又立刻跳回 0.72，形成缩放期间的
+                // 周期性锯齿"闪屏"。现在改为只衰减一次并保持在 0，
+                // 直到不再满足 settle 条件才复位。
             } else if (!isVectorZoomingWithBg && this._bgFadeInStart == null && this._bgFadeOutStart == null) {
                 delete this._backgroundSettleStart;
                 delete this._backgroundSettleUntil;
             }
 
-            if (this._backgroundSettleStart && this._backgroundSettleUntil && this._backgroundSettleUntil > nowTs) {
+            if (this._backgroundSettleStart && this._backgroundSettleUntil) {
                 const settleDuration = Math.max(1, this._backgroundSettleUntil - this._backgroundSettleStart);
                 const settleProgress = Math.min(1, Math.max(0, (nowTs - this._backgroundSettleStart) / settleDuration));
                 // Only let raster settle override if vector fade hasn't already set a value
@@ -1659,15 +1683,18 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             let count = 0;
             // Frame budget: limit tiles consumed per frame to prevent
             // the main thread from being blocked by tile uploads/decode during rapid pan.
-            // Uses layer-level tileLimitPerFrame first, falls back to global maxTilesPerFrame.
+            // Uses layer-level tileLimitPerFrame (> 0) first, falls back to global maxTilesPerFrame.
             // 帧预算：限制每帧消费的瓦片数量，防止快速平移期间
-            // 主线程被瓦片上传/解码阻塞。优先使用图层级 tileLimitPerFrame，
+            // 主线程被瓦片上传/解码阻塞。优先使用图层级 tileLimitPerFrame（> 0），
             // 否则回退到全局 maxTilesPerFrame。
-            let baseLimit = Math.max(0,
-                this.layer.options['tileLimitPerFrame'] != null
-                    ? this.layer.options['tileLimitPerFrame']
-                    : GlobalConfig.maxTilesPerFrame
-            );
+            // 【性能】栅格瓦片图层（TileLayer/TerrainLayer/WMSTileLayer）默认
+            // tileLimitPerFrame = 0；若把 0 当作"无限制"，会绕过全局帧预算，使队列中
+            // 一次性上百张瓦片在本帧全部解码/上传，主线程长时间阻塞（表现为"浏览器不响应"）。
+            // 因此这里把 0 / 未设置统一视为"用全局帧预算"，保证每帧消费量始终有界
+            // （对齐 Leaflet 的瓦片队列节流策略）。
+            const layerLimit = this.layer.options['tileLimitPerFrame'];
+            const hasLayerLimit = layerLimit != null && layerLimit > 0;
+            let baseLimit = Math.max(0, hasLayerLimit ? layerLimit : GlobalConfig.maxTilesPerFrame);
             // During interaction (pan/zoom), increase per-frame tile
             // consumption to accelerate tile visibility and eliminate white gaps.
             // Only boost when panMultiplier is > 1 and limit is finite.
@@ -1698,14 +1725,17 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                 if (this._vtStaleZoomGapTooLarge()) {
                     delete this._vtZoomEndGraceUntil;
                     delete this._vtZoomEndGraceStart;
-                } else if (this.tilesLoading && Object.keys(this.tilesLoading).length && (_consumeGraceNow - graceStart) < 600) {
+                } else if (countKeys(this.tilesLoading) && (_consumeGraceNow - graceStart) < 600) {
                     this._vtZoomEndGraceUntil = _consumeGraceNow + 200;
                 } else {
                     delete this._vtZoomEndGraceUntil;
                 }
             }
             const inVectorGracePeriod = !!(this._vtZoomEndGraceUntil) && now() < this._vtZoomEndGraceUntil;
-            if ((map && map.isInteracting() || inVectorGracePeriod) && baseLimit > 0) {
+            // 【性能】仅在图层显式设置了正的 tileLimitPerFrame 时才应用交互/缩小加速；
+            // 使用全局帧预算的图层（栅格/地形）保持平缓的固定消费节奏，
+            // 避免平移/缩小倍率叠加（3×3）导致单帧消费数百张瓦片、主线程长时间阻塞。
+            if ((map && map.isInteracting() || inVectorGracePeriod) && hasLayerLimit && baseLimit > 0) {
                 const panMultiplier = Math.max(GlobalConfig.panLoadLimitMultiplier || 1, 1);
                 baseLimit = Math.ceil(baseLimit * panMultiplier);
                 // During zoom-out, apply an additional multiplier to consume new tiles
@@ -1720,7 +1750,10 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                     baseLimit = Math.ceil(baseLimit * zoomOutConsumeMultiplier);
                 }
             }
-            const limit = baseLimit;
+            // 硬上限：无论倍率如何叠加，单帧消费量都必须有界，
+            // 防止异常配置（图层/全局值过大）导致单帧上传数百张瓦片而卡死主线程。
+            const consumeCeiling = Math.max(32, (GlobalConfig.maxTilesPerFrame || 32) * 2);
+            const limit = baseLimit > 0 ? Math.min(baseLimit, consumeCeiling) : baseLimit;
             const queue = this._tileQueue;
 
             // P0: Sort queue for consumption priority.
@@ -1730,22 +1763,27 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             // During zoom IN, center tiles are most visible first (center-first).
             // During pan: edge-first (tiles at the leading edge are newly visible and
             //   cause white gaps; center tiles are already loaded).
-            // During interaction: always sort (not just when queue exceeds limit) to
-            //   ensure new edge tiles get consumed before already-loaded center tiles.
+            // During interaction: sort only when the queue exceeds this frame's
+            //   consumption limit (otherwise every queued tile is consumed anyway
+            //   and the ordering is irrelevant).
             // P0：对队列排序以确定消费优先级。
             // 缩小时视口扩张——边缘瓦片是新可见的并会产生白斑，
             // 因此使用边缘优先策略（类似平移模式），让新的边界区域瓦片
             // 在已加载的中心瓦片之前被消费。
             // 放大时，中心瓦片最先可见（中心优先）。
             // 平移时：边缘优先（前缘的瓦片是新可见的并会产生白斑；中心瓦片已加载）。
-            // 交互期间：始终排序（而非仅在队列超限时），确保新的边缘瓦片
-            //   先于已加载的中心瓦片被消费。
+            // 交互期间：仅当队列超过本帧消费上限时才排序，确保被消费的子集
+            //   优先覆盖新可见的边缘区域；队列未超限时本帧全部消费，排序无意义。
             const isZoomOutSortMode = map && map.isZooming && map.isZooming() &&
                 this._zoomTransitionDirection === -1;
             const isPanSortMode = (map && map.isMoving && map.isMoving() &&
                 !(map.isZooming && map.isZooming())) || isZoomOutSortMode;
-            const shouldSortQueue = queue.length > 1 && limit > 0 &&
-                (queue.length > limit || isPanSortMode);
+            // 【性能】仅当队列长度超过本帧消费上限时才需要排序：
+            // 此时排序决定"哪些瓦片被消费"，顺序才有意义。
+            // 若 queue.length <= limit，本帧会把队列全部消费，顺序无关紧要，
+            // 排序纯属每帧一次 O(n log n) 的无谓开销（平移/缩小时尤其明显）。
+            // 参考 Leaflet 的瓦片队列处理：不做逐帧重排。
+            const shouldSortQueue = limit > 0 && queue.length > limit;
             if (shouldSortQueue) {
                 const tileGrids = this._frameTileGrids;
                 let center = null;
@@ -1955,10 +1993,23 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
         }
 
         _getReusableBackgroundTile(tileId: TileId) {
-            let tile = this.tileCache.getAndRemove(tileId);
-            if (!tile && this.tilesInView) {
-                tile = this.tilesInView[tileId];
+            // 命中缓存时改用 LRUCache.get：它同样把条目移到 MRU 端，但不像
+            // getAndRemove + add 那样做两次 Map 变更、两次尺寸估算，也不会因 add
+            // 的容量检查触发一次 shrink 驱逐。本方法在每个加载中瓦片的每帧都会被
+            // 调用 4~20 次（_findChildTiles 的 1/2 级子瓦片探测），这条路径的
+            // Map 查找在火焰图中即为 LRUCache.has 的自耗时来源。
+            const cached = this.tileCache.get(tileId);
+            if (cached) {
+                if (this.isValidCachedTile(cached)) {
+                    cached.current = true;
+                    return cached;
+                }
+                // 无效条目：原实现（getAndRemove）会把它从缓存移除，且因 tile 非空
+                // 不再回退到 tilesInView/snapshot 查找；此处保持同样的语义。
+                this.tileCache.remove(tileId);
+                return null;
             }
+            let tile = this.tilesInView && this.tilesInView[tileId];
             // During zoom-out, lower-zoom parent tiles are frequently evicted from
             // the LRU cache during zoom-in. Search the zoom snapshot as an additional
             // source to find fallback tiles that can fill coverage gaps.
@@ -1967,7 +2018,6 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             }
             if (tile && this.isValidCachedTile(tile)) {
                 tile.current = true;
-                this.tileCache.add(tileId, tile);
                 return tile;
             }
             return null;
@@ -2362,7 +2412,7 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                 }
             }
             const zooming = !!(map && map.isZooming && map.isZooming());
-            const tilesLoadingCount = this.tilesLoading ? Object.keys(this.tilesLoading).length : 0;
+            const tilesLoadingCount = countKeys(this.tilesLoading);
             const isRasterTileLayer = !((this.layer as any)?.isVectorTileLayer);
             const estimatedTargetTileCount = Math.max(
                 dominantCurrent.tiles.length + tilesLoadingCount,
@@ -2529,33 +2579,23 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
         }
 
         getTileFadingOpacity(tileImage: Tile['image']): number {
-            if (!this.layer.options['fadeAnimation'] || !tileImage.loadTime) {
+            if (!tileImage.loadTime || (tileImage as any).fadeAnimationFinished) {
                 return 1;
             }
-            const map = this.getMap();
-            const nowTime = now();
-            // 交互期间直接显示目标瓦片，避免缩放放大时出现明显的"扩散式"淡入。
-            if (map && map.isInteracting && map.isInteracting()) {
-                this._interactingTimestamp = nowTime;
+            if (!this.layer.options['fadeAnimation']) {
+                // 缩放/settle 会临时关闭逐瓦片淡入；已按不透明上屏的瓦片之后不能
+                // 再退回半透明，否则缩放结束会产生"闪一下又变淡"的反向跳变。
+                (tileImage as any).fadeAnimationFinished = true;
                 return 1;
             }
-            // P0: 矢量瓦片缩放结束宽限期（onZoomEnd 后 500ms+）内保持全不透。
-            // isInteracting 变 false 后，若新层级瓦片 loadTime 落在淡入期，fade 计算
-            // 会把已显示的瓦片打回半透明，视觉上表现为"瓦片出现后闪一下就变淡/消失"。
-            // 宽限期内保持 opacity=1，直到新层级瓦片稳定后再恢复淡入计算。
-            if (this._vtZoomEndGraceUntil && nowTime < this._vtZoomEndGraceUntil) {
-                this._interactingTimestamp = nowTime;
-                return 1;
+            const fadeDuration = this.layer.options['fadeDuration'] || 300;
+            const progress = Math.min(1, Math.max(0, (now() - tileImage.loadTime) / fadeDuration));
+            if (progress >= 1) {
+                (tileImage as any).fadeAnimationFinished = true;
             }
-            // 交互刚结束时，在交互期间已显示的瓦片继续保持全不透，
-            // 避免因 loadTime 尚在淡入期内导致的"全不透→半透明→全不透"闪烁跳变。
-            const { _interactingTimestamp, layer: { options: { fadeDuration } } } = this;
-            if (_interactingTimestamp && tileImage.loadTime <= _interactingTimestamp) {
-                if (nowTime - _interactingTimestamp < (fadeDuration || 167)) {
-                    return 1;
-                }
-            }
-            return Math.min(1, (nowTime - tileImage.loadTime) / (fadeDuration || 167));
+            // smoothstep 让每块新瓦片在父级/旧瓦片上柔和显现，平移期间也保持淡入，
+            // 避免到齐时逐块硬切；开始和结束处的速度均为零。
+            return progress * progress * (3 - 2 * progress);
         }
 
         clearTileCaches(): void {
@@ -2640,7 +2680,7 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                 if (this._vtStaleZoomGapTooLarge()) {
                     delete this._vtZoomEndGraceUntil;
                     delete this._vtZoomEndGraceStart;
-                } else if (this.tilesLoading && Object.keys(this.tilesLoading).length && (_graceNow - graceStart) < 600) {
+                } else if (countKeys(this.tilesLoading) && (_graceNow - graceStart) < 600) {
                     this._vtZoomEndGraceUntil = _graceNow + 200;
                 } else {
                     delete this._vtZoomEndGraceUntil;

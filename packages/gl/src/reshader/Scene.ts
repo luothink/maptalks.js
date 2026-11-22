@@ -16,6 +16,10 @@ let _distCacheSize = 256;
 const _sortIndices: number[] = [];
 const _sortScratch: Mesh[] = [];
 
+// 复用的命令键缓存，供 _sortOpaquesByCommand 预计算每个 opaque mesh 的 render command key。
+// Reused command-key buffer for _sortOpaquesByCommand, holding each opaque mesh's pre-computed render command key.
+const _cmdKeys: string[] = [];
+
 // 动态扩容距离缓存数组，保证 _sortTransparentsByDistance 写操作不越界。
 // Dynamically expands the distance buffer so _sortTransparentsByDistance never writes out-of-bounds.
 function ensureDistCacheSize(size: number) {
@@ -40,6 +44,9 @@ class Scene {
     _dirty: boolean
     //@internal 缓存上一次透明的mesh排序使用的相机位置
     _lastSortCamPos?: vec3
+    //@internal 标记 opaque 列表需要按 render command 重新聚类（合批）。
+    //@internal Flag: the opaque list needs re-clustering by render command for draw batching.
+    _cmdSortDirty: boolean
 
     constructor(meshes) {
         this._id = uid++;
@@ -76,17 +83,29 @@ class Scene {
         if (!mesh || (Array.isArray(mesh) && !mesh.length)) {
             return this;
         }
-        const meshes = Array.isArray(mesh) ? mesh : [mesh];
         // 懒初始化 _meshSet：首次 addMesh 才分配，减少空 Scene 的内存占用。
         // Lazy-init _meshSet only on first add to keep empty Scenes lightweight.
         const set = this._meshSet || (this._meshSet = new Set<Mesh>());
-        for (let i = 0, len = meshes.length; i < len; i++) {
-            const mesh = meshes[i];
-            // Set.has 去重 + properties 守卫，确保不会把同一 mesh / 未初始化 mesh 重复压入 meshes 数组。
-            // Dedupe via Set.has plus the .properties guard, so the same mesh (or an incomplete one) never gets pushed twice.
-            if (mesh && mesh.properties && !set.has(mesh)) {
+        // 【性能】单个 mesh 走免分配快路径。地形/瓦片图层每帧会对每个 tile 调用
+        // 一次 addMesh(mesh)，原实现每次都创建 [mesh] 临时数组，形成持续的
+        // GC 压力。单 mesh 分支直接操作，避免该分配。
+        // Fast path for a single mesh — avoids the [mesh] temporary array that the
+        // per-tile per-frame addMesh calls would otherwise allocate.
+        if (!Array.isArray(mesh)) {
+            if (mesh.properties && !set.has(mesh)) {
                 set.add(mesh);
                 this.meshes.push(mesh);
+                this.dirty();
+            }
+            return this;
+        }
+        for (let i = 0, len = mesh.length; i < len; i++) {
+            const m = mesh[i];
+            // Set.has 去重 + properties 守卫，确保不会把同一 mesh / 未初始化 mesh 重复压入 meshes 数组。
+            // Dedupe via Set.has plus the .properties guard, so the same mesh (or an incomplete one) never gets pushed twice.
+            if (m && m.properties && !set.has(m)) {
+                set.add(m);
+                this.meshes.push(m);
                 this.dirty();
             }
         }
@@ -97,38 +116,52 @@ class Scene {
         if (!mesh || (Array.isArray(mesh) && !mesh.length)) {
             return this;
         }
-        const meshes = Array.isArray(mesh) ? mesh : [mesh];
         const set = this._meshSet;
         // 没有 _meshSet 意味着从未 add 过任何 mesh，直接短路返回。
         // Short-circuit when _meshSet was never allocated — nothing was added so nothing to remove.
         if (!set) {
             return this;
         }
+        // 【性能】单 mesh 免分配快路径（与 addMesh 对称）。
+        // Symmetric allocation-free fast path for a single mesh (mirrors addMesh).
+        if (!Array.isArray(mesh)) {
+            if (mesh.properties && set.has(mesh)) {
+                set.delete(mesh);
+                this._rebuildMeshesAfterRemove(set);
+            }
+            return this;
+        }
         // 命中标记：只要删除了至少一个 mesh，才重新构建 meshes 数组 + 置 dirty。
         // Hit flag — rebuild .meshes and flip dirty only when at least one mesh was actually removed.
         let hit = false;
-        for (let i = 0; i < meshes.length; i++) {
-            const mesh = meshes[i];
-            if (mesh && set.has(mesh)) {
+        for (let i = 0; i < mesh.length; i++) {
+            const m = mesh[i];
+            if (m && set.has(m)) {
                 hit = true;
-                set.delete(mesh);
+                set.delete(m);
             }
         }
         if (hit) {
-            const filterMeshes = [];
-            const srcMeshes = this.meshes;
-            for (let i = 0; i < srcMeshes.length; i++) {
-                const mesh = srcMeshes[i];
-                // 以 Set 为真值源重建 meshes，同时再次校验 properties 以过滤残留的脏引用。
-                // Rebuild .meshes using the Set as source of truth; re-check .properties to drop any stale references.
-                if (mesh && mesh.properties && set.has(mesh)) {
-                    filterMeshes.push(mesh);
-                }
-            }
-            this.meshes = filterMeshes;
-            this.dirty();
+            this._rebuildMeshesAfterRemove(set);
         }
         return this;
+    }
+
+    // 以 Set 为真值源重建 meshes 数组，并置 dirty。
+    // Rebuild .meshes from the Set as source of truth, then flag dirty.
+    private _rebuildMeshesAfterRemove(set: Set<Mesh>) {
+        const filterMeshes = [];
+        const srcMeshes = this.meshes;
+        for (let i = 0; i < srcMeshes.length; i++) {
+            const mesh = srcMeshes[i];
+            // 以 Set 为真值源重建 meshes，同时再次校验 properties 以过滤残留的脏引用。
+            // Rebuild .meshes using the Set as source of truth; re-check .properties to drop any stale references.
+            if (mesh && mesh.properties && set.has(mesh)) {
+                filterMeshes.push(mesh);
+            }
+        }
+        this.meshes = filterMeshes;
+        this.dirty();
     }
 
     getMeshes() {
@@ -148,11 +181,13 @@ class Scene {
         // 清空相机位置缓存，下次 sortMeshes 必定重排。
         // Drop the cached camera position so the next sortMeshes call will re-sort from scratch.
         this._lastSortCamPos = undefined;
+        this._cmdSortDirty = true;
         return this;
     }
 
     dirty() {
         this._dirty = true;
+        this._cmdSortDirty = true;
         return this;
     }
 
@@ -243,9 +278,67 @@ class Scene {
         }
     }
 
-    getSortedMeshes(): { opaques?: Mesh[], transparents?: Mesh[] } {
+    // 按 mesh.getCommandKey(device) 对不透明 mesh 做稳定的聚类排序，使同 render command 的
+    // mesh 相邻排列，从而让 MeshShader.draw 已有的「相邻同 command 合并」覆盖更长批次，
+    // 减少 regl run() 调用次数与 program / attribute / uniform 状态切换（draw call 合批）。
+    // 仅重排不透明 mesh：其渲染结果依赖深度测试，顺序不敏感；透明 mesh 仍需保持按距离排序。
+    // Stable-cluster opaque meshes by their render command key so that identical commands become
+    // contiguous, letting the existing adjacent-command merge in MeshShader.draw coalesce into
+    // longer batches and thus cut regl run() calls and program/attribute/uniform state switches.
+    // Only opaques are reordered (depth-tested, order-independent); transparents keep distance order.
+    //@internal
+    _sortOpaquesByCommand(opaques: Mesh[], device: any) {
+        const len = opaques ? opaques.length : 0;
+        if (len < 2) {
+            return;
+        }
+        // Pass 1: 预计算命令键（getCommandKey 内部有缓存，命中时仅返回字符串）。
+        // Pass 1: pre-compute command keys (getCommandKey is internally cached, so hits just return a string).
+        _cmdKeys.length = len;
+        for (let i = 0; i < len; i++) {
+            const mesh: any = opaques[i];
+            _cmdKeys[i] = mesh.getCommandKey ? mesh.getCommandKey(device) : '';
+        }
+
+        // Pass 2: 索引排序，同键保持原始相对顺序（稳定且确定）。
+        // Pass 2: index-based sort, ties keep the original relative order (stable & deterministic).
+        _sortIndices.length = len;
+        for (let i = 0; i < len; i++) {
+            _sortIndices[i] = i;
+        }
+        _sortIndices.sort((a, b) => {
+            const ka = _cmdKeys[a];
+            const kb = _cmdKeys[b];
+            if (ka < kb) {
+                return -1;
+            }
+            if (ka > kb) {
+                return 1;
+            }
+            return a - b;
+        });
+
+        // Pass 3: 按索引重排 opaques（借用复用暂存数组，原地写回）。
+        // Pass 3: reorder opaques in place via the reused scratch array.
+        _sortScratch.length = len;
+        for (let i = 0; i < len; i++) {
+            _sortScratch[i] = opaques[_sortIndices[i]];
+        }
+        for (let i = 0; i < len; i++) {
+            opaques[i] = _sortScratch[i];
+        }
+    }
+
+    getSortedMeshes(device?: any): { opaques?: Mesh[], transparents?: Mesh[] } {
         if (this._dirty) {
             this.sortMeshes();
+        }
+        // 场景结构变化后仅重排一次；device 缺失（无合批上下文）或存在自定义 sortFunction 时跳过。
+        // Re-cluster only once after the scene structure changes; skipped when there is no device
+        // (no batching context) or a custom sortFunction is in effect.
+        if (device && this._cmdSortDirty && !this.sortFunction) {
+            this._sortOpaquesByCommand(this.sortedMeshes.opaques, device);
+            this._cmdSortDirty = false;
         }
         return this.sortedMeshes || {};
     }

@@ -105,6 +105,12 @@ class GroupGLLayerRenderer extends CanvasCompatible(LayerAbstractRenderer) {
 
     _renderChildLayers(methodName, args) {
         this._renderMode = 'default';
+        // 每帧推进地形开启/关闭的透明度淡入淡出（会自动请求重绘直到动画结束）
+        // Advance the terrain enable/disable opacity fade every frame
+        // (it schedules a redraw until the animation finishes).
+        if (this.layer._updateTerrainFade) {
+            this.layer._updateTerrainFade();
+        }
         const hasRenderTarget = this.hasRenderTarget();
         const drawContext = this._getDrawContext(args);
         if (hasRenderTarget) {
@@ -115,6 +121,11 @@ class GroupGLLayerRenderer extends CanvasCompatible(LayerAbstractRenderer) {
         //如果放到图层后画，会出现透明图层下的ground消失的问题，#145
         this.drawGround(true);
         if (!hasRenderTarget) {
+            // 直接渲染到默认帧缓冲时，先用可配置底色铺底，避免半透明图层透出页面白底
+            // When rendering straight into the default framebuffer, lay down the
+            // configurable background color first so semi-transparent layers reveal
+            // the background instead of the page's white backface.
+            this._clearBackgroundColor();
             this._renderInMode('default', null, methodName, args, true);
             return;
         }
@@ -556,7 +567,13 @@ class GroupGLLayerRenderer extends CanvasCompatible(LayerAbstractRenderer) {
             depth: 1,
             stencil: 0
         };
-        if (!forceClearColor && (mapRenderer.isWebGL() || mapRenderer.isWebGPU())) {
+        // 配置了底色时始终用它清屏（替代透明黑），否则维持原有透明清屏行为
+        // Always clear with the configured background color when present
+        // (instead of transparent black); otherwise keep the original behaviour.
+        const bgColor = this.layer._getBackgroundColor && this.layer._getBackgroundColor();
+        if (bgColor) {
+            clearOptions.color = bgColor;
+        } else if (!forceClearColor && (mapRenderer.isWebGL() || mapRenderer.isWebGPU())) {
             delete clearOptions.color;
         }
         if (this._targetFBO) {
@@ -567,6 +584,23 @@ class GroupGLLayerRenderer extends CanvasCompatible(LayerAbstractRenderer) {
             clearOptions.framebuffer = this._outlineFBO;
             device.clear(clearOptions);
         }
+    }
+
+    /**
+     * 用可配置底色清屏当前绑定的帧缓冲（无底色或全透明时不做任何事）。
+     * Clear the currently bound framebuffer with the configurable background
+     * color (no-op when unset or fully transparent).
+     */
+    _clearBackgroundColor() {
+        const bgColor = this.layer._getBackgroundColor && this.layer._getBackgroundColor();
+        if (!bgColor || bgColor[3] <= 0) {
+            return;
+        }
+        this.device.clear({
+            color: bgColor,
+            depth: 1,
+            stencil: 0
+        });
     }
 
     resizeCanvas() {

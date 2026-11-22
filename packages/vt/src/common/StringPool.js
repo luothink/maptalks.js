@@ -37,50 +37,27 @@ class StringPool {
     }
 
     /**
-     * Intern all values of a plain object in-place.
+     * Intern the values of a plain object in-place.
      * Only string values are interned; nested objects are NOT recursed into.
      * @param {Object} obj - the object whose values to intern
      * @returns {Object} the same object (mutated in-place)
      *
-     * 对普通对象的所有"值"原地做字符串驻留（键不做处理）。
-     * 只驻留字符串类型的值，并且不会递归进入嵌套对象/数组，适用于扁平属性对象。
-     * 返回原对象引用（原地修改）。
-     */
-    internObjectValues(obj) {
-        if (!obj || typeof obj !== 'object') return obj;
-        const keys = Object.keys(obj);
-        for (let i = 0; i < keys.length; i++) {
-            const k = keys[i];
-            obj[k] = this.intern(obj[k]);
-        }
-        return obj;
-    }
-
-    /**
-     * Intern both keys AND values of an object in-place.
-     * Extra property names like "name", "class", "highway" appear across thousands
-     * of features - interning them avoids creating separate string instances.
-     * @param {Object} obj
-     * @returns {Object} the same object (mutated in-place)
+     * 只对普通对象的"值"原地做字符串驻留（属性键不处理），不递归进入嵌套对象/数组。
      *
-     * 对对象的"键"和"值"同时原地做字符串驻留。
-     * 像 "name" / "class" / "highway" 这类属性名会在数千个要素中重复出现，
-     * 把键也驻留可以避免每个要素各自持有相同的键名字符串实例。
-     * 若键在驻留后引用发生变化，会删除旧键并以驻留后的新键重新赋值；否则仅更新值。
+     * 属性键无需驻留：JS 对象的属性名在 V8 内部一律以 internalized string 存储
+     * （对象自身属性的名字本就在字符串表中唯一化），Object.keys() 返回的就是这些
+     * 已唯一化的字符串。因此对键再做一次 Map 去重不会带来任何内存收益，只是每个
+     * 要素每个键多一次 Map.get；更糟的是当键引用不同时会执行 `delete obj[oldKey]`，
+     * 把属性对象打回字典模式，使其后续的属性访问与遍历都变慢。
+     * 解析热路径上（百万级要素 × 多个键）这一项即表现为火焰图中的 intern 自耗时，
+     * 故此处只驻留值。
      */
     internAllInPlace(obj) {
         if (!obj || typeof obj !== 'object') return obj;
         const keys = Object.keys(obj);
         for (let i = 0; i < keys.length; i++) {
-            const oldKey = keys[i];
-            const newKey = this.intern(oldKey);
-            const value = obj[oldKey];
-            if (newKey !== oldKey) {
-                delete obj[oldKey];
-                obj[newKey] = this.intern(value);
-            } else {
-                obj[oldKey] = this.intern(value);
-            }
+            const k = keys[i];
+            obj[k] = this.intern(obj[k]);
         }
         return obj;
     }

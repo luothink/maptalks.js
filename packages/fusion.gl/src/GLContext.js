@@ -8,6 +8,11 @@ import MockExtensions from "./extensions/Mocks";
 
 let uid = 1;
 
+// 0 = 未设置，1 = webgl1，2 = webgl2：记录原型链当前指向的上下文类型。
+// 0 = unset, 1 = webgl1, 2 = webgl2: which context kind the prototype chain
+// currently points at.
+let _patchedProtoKind = 0;
+
 // work around for maptalks/issues#601, class name changed from GLContext to WebGL2RenderingContext
 
 // three needs constructor.name to determine whether it's a webgl2 context, see
@@ -34,15 +39,31 @@ class WebGL2RenderingContext /* GLContext */ {
 
         this._gl["_fusiongl_drawCalls"] = 0;
 
+        // 预置 activeUnit，保持实例形状稳定（避免 _restore 中 delete 造成的字典模式退化）。
+        // Pre-declare activeUnit so the instance shape stays stable (avoids the
+        // dictionary-mode transition caused by delete in _restore).
+        this.activeUnit = null;
+
         this._is2 =
             typeof window.WebGL2RenderingContext !== "undefined" &&
             this._gl instanceof window.WebGL2RenderingContext;
 
-        const myProto = Object.getPrototypeOf(this);
-        if (this._is2) {
-            Object.setPrototypeOf(myProto, window.WebGL2RenderingContext.prototype);
-        } else {
-            Object.setPrototypeOf(myProto, WebGLRenderingContext.prototype);
+        // 原型链只在上下文类型首次出现(或类型切换)时改写一次。
+        // 每次构造都调用 setPrototypeOf 会让 V8 反复使原型链失效，
+        // 使所有包装方法的属性访问退化为慢路径。
+        // Only mutate the shared prototype once per context kind: calling
+        // setPrototypeOf on every construction repeatedly invalidates the
+        // prototype chain and deoptimizes every wrapper method access.
+        const protoKind = this._is2 ? 2 : 1;
+        if (_patchedProtoKind !== protoKind) {
+            _patchedProtoKind = protoKind;
+            const myProto = Object.getPrototypeOf(this);
+            Object.setPrototypeOf(
+                myProto,
+                this._is2
+                    ? window.WebGL2RenderingContext.prototype
+                    : WebGLRenderingContext.prototype
+            );
         }
 
         this._attrLimit = gl.getParameter(gl["MAX_VERTEX_ATTRIBS"]);

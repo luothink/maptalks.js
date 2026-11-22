@@ -3,6 +3,11 @@ import { include } from "../Utils";
 
 const nonNaNArray = [];
 
+// 复用的实参数组，避免 uniformMatrix*fv 每次调用都经 rest 参数分配一个新数组。
+// Reusable args array so uniformMatrix*fv does not allocate a fresh array via a
+// rest parameter on every call.
+const tmpMatrixArgs = [false, null];
+
 include(GLContext.prototype, {
     bindAttribLocation(program, index, name) {
         return this._gl.bindAttribLocation(program, index, name);
@@ -96,7 +101,7 @@ include(GLContext.prototype, {
         );
     },
 
-    _ifUniformEquals(location, ...args) {
+    _ifUniformEquals(location, args) {
         const program = this.states.program;
         if (!program) {
             return false;
@@ -117,14 +122,18 @@ include(GLContext.prototype, {
      * https://developer.mozilla.org/en-US/docs/Web/API/WebGLRenderingContext/uniformMatrix
      */
     uniformMatrix2fv(location, transpose, value) {
-        if (this._ifUniformEquals(location, transpose, value)) {
+        tmpMatrixArgs[0] = transpose;
+        tmpMatrixArgs[1] = value;
+        if (this._ifUniformEquals(location, tmpMatrixArgs)) {
             return;
         }
         this._checkAndRestore();
         this._gl.uniformMatrix2fv(location, transpose, value);
     },
     uniformMatrix3fv(location, transpose, value) {
-        if (this._ifUniformEquals(location, transpose, value)) {
+        tmpMatrixArgs[0] = transpose;
+        tmpMatrixArgs[1] = value;
+        if (this._ifUniformEquals(location, tmpMatrixArgs)) {
             return;
         }
         this._checkAndRestore();
@@ -136,7 +145,9 @@ include(GLContext.prototype, {
             return;
         }
         value = this._checkMatrix4fvNaN(value);
-        if (this._ifUniformEquals(location, transpose, value)) {
+        tmpMatrixArgs[0] = transpose;
+        tmpMatrixArgs[1] = value;
+        if (this._ifUniformEquals(location, tmpMatrixArgs)) {
             return;
         }
         this._gl.uniformMatrix4fv(location, transpose, value);

@@ -599,7 +599,10 @@ include(
             if (!preStates) {
                 return;
             }
-            delete this.activeUnit;
+            // 用赋值代替 delete：delete 会让实例退化为字典模式，拖慢所有 this.* 访问。
+            // Assign instead of delete: delete turns the instance into dictionary
+            // mode and slows down every this.* access.
+            this.activeUnit = null;
             const target = this.states;
 
             const gl = this._gl;
@@ -618,7 +621,18 @@ include(
                     if (target.program !== preStates.program) {
                         gl.useProgram(target.program);
                         if (target.program) {
-                            activeAttibNum = gl.getProgramParameter(target.program, gl['ACTIVE_ATTRIBUTES']);
+                            // ACTIVE_ATTRIBUTES 在 program 链接完成后即固定不变，缓存到
+                            // program 对象上，避免每次上下文切换都触发一次同步驱动查询
+                            // (原先这里是火焰图中 getProgramParameter 的主要耗时来源)。
+                            // ACTIVE_ATTRIBUTES is immutable once the program is linked;
+                            // cache it on the program object instead of issuing a sync
+                            // driver query on every context switch (this was the main
+                            // source of the getProgramParameter hotspot in the profile).
+                            activeAttibNum = target.program.__fusionActiveAttribs;
+                            if (activeAttibNum === undefined) {
+                                activeAttibNum = gl.getProgramParameter(target.program, gl['ACTIVE_ATTRIBUTES']);
+                                target.program.__fusionActiveAttribs = activeAttibNum;
+                            }
                         }
                     }
                 } else if (p === 'framebuffer') {

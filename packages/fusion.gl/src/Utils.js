@@ -78,6 +78,15 @@ export function createDefaultStates(gl) {
         },
         //-----------------------------
         program : null,
+        // 预置 activeAttribType / vao，保证 states 对象形状稳定：
+        // 这两个键原先由 useProgram/bindVertexArray 动态添加，会使 states 退化为
+        // 字典模式，拖慢整个包装层对 states.* 的访问。
+        // Pre-declare activeAttribType / vao to keep the states object's hidden
+        // class stable: they used to be added lazily by useProgram /
+        // bindVertexArray, which turned states into dictionary mode and slowed
+        // down every states.* access across the wrapper layer.
+        activeAttribType : 0,
+        vao : null,
         framebuffer : {
             0x8D40 : null, //FRAMEBUFFER
             0x8CA8 : null, //READ_FRAMEBUFFER

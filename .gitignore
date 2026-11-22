@@ -32,3 +32,16 @@ web.config
 
 *.tsbuildinfo
 *.map
+
+# gen-shadow --internal 自动生成的影子包输出（本地联调使用，按需保留或忽略）
+# 若希望把 vendor 提交到 Git 供团队使用，把下一行注释掉即可
+/vendor/
+mtk-perf_opt_vt-1
+gis-pipeline-3d-platform
+leadmap-gis-engine-web
+maptalks.js-master
+mapbox-gl-js-main
+maplibre-gl-js-main
+Leaflet-main
+cesium-main
+maptalks.three-master

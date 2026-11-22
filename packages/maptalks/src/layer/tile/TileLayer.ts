@@ -86,7 +86,7 @@ class TileHashset {
  * @property              [options.fragmentShader=null]  - custom fragment shader, replace <a href="https://github.com/maptalks/maptalks.js/blob/master/src/renderer/layer/tilelayer/TileLayerGLRenderer.js#L8">the default fragment shader</a>
  * @property              [options.crossOrigin=null]    - tile image's corssOrigin
  * @property             [options.fadeAnimation=true]  - fade animation when loading tiles
- * @property              [options.fadeDuration=167]    - fading animation duration in ms, default is 167 (10 frames)
+ * @property              [options.fadeDuration=300]    - fading animation duration in ms, default is 300 (18 frames)
  * @property             [options.debug=false]         - if set to true, tiles will have borders and a title of its coordinates.
  * @property              [options.renderer=gl]         - TileLayer's renderer, canvas or gl. gl tiles requires image CORS that canvas doesn't. canvas tiles can't pitch.
  * @property              [options.maxCacheSize=256]    - maximum number of tiles to cache
@@ -135,7 +135,7 @@ const options: TileLayerOptionsType = {
 
     'fadeAnimation': !IS_NODE,
 
-    'fadeDuration': (1000 / 60 * 10),
+    'fadeDuration': 300,
 
     'debug': false,
 
