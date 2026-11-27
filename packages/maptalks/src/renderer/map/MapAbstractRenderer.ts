@@ -287,7 +287,18 @@ class MapAbstractRenderer extends MapRenderer {
             return true;
         }
         for (let i = 0, len = layers.length; i < len; i++) {
-            if (this._checkLayerRedraw(layers[i])) {
+            const layer = layers[i];
+            // 隐藏层不会参与绘制（drawLayers 会跳过），其 renderer 上的
+            // _toRedraw 请求永远不会被消费清零；若让隐藏层参与本判定，
+            // 一条陈旧的 _toRedraw 就会让整个场景每帧全量重绘（即使重绘
+            // 请求来自一个不可见的标注/蒙皮层）。跳过不可见层。
+            // Invisible layers are skipped by drawLayers, so their _toRedraw
+            // flag is never consumed/cleared. Letting them drive this check
+            // forces a full-scene repaint every frame from a stale flag.
+            if (!layer.isVisible()) {
+                continue;
+            }
+            if (this._checkLayerRedraw(layer)) {
                 return true;
             }
         }
@@ -695,8 +706,16 @@ class MapAbstractRenderer extends MapRenderer {
             framestamp = framestamp || 0;
             this._frameTimestamp = framestamp;
             this._resizeCount = 0;
-            this.renderFrame(framestamp);
-            this._frameCycleRenderCount = 0;
+            try {
+                this.renderFrame(framestamp);
+            } finally {
+                // An uncaught exception in renderFrame must not kill the frame loop:
+                // requestAnimFrame is registered AFTER renderFrame, so any error
+                // here would otherwise stop all rendering and map interactions.
+                this._frameCycleRenderCount = 0;
+                this._animationFrame = requestAnimFrame(this._bindFrameLoop);
+            }
+            return;
         } else if (this.map.options.debug) {
             console.log('skip framing, frameCycleRenderCount:', this._frameCycleRenderCount);
         }

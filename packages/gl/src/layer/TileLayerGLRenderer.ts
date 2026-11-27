@@ -196,11 +196,93 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
         }
         opacity *= layerOpacity;
 
+        // 瓦片淡入期间用 片元级双纹理混合替代"父级 mesh 叠加 + 子级 alpha 爬坡"。淡入中把
+        // 已加载父级瓦片纹理作为第二纹理，mix(parent, child, fadeProgress)，
+        // mesh 保持不透明：进度 0 时整片显示父级影像（不透出地图背景色），
+        // 1 时完全切换到本级瓦片。仅在绘制当前瓦片集合时生效，父/子背景瓦片
+        // 维持原透明度逻辑。
+        // during fade-in of a current tile,
+        // mix the loaded parent tile texture in the fragment shader; the mesh
+        // stays opaque, so progress 0 fully shows parent imagery instead of
+        // leaking the map background.
+        const fadeProgress = this.getTileFadingOpacity(tileImage);
+        const props = mesh.properties;
+        // 每帧重新解析父级：父级瓦片可能在淡入期间被淘汰，其纹理会回池并在
+        // 池溢出时被销毁。crossFade 为 null（父级消失）时必须立即解除 mesh 对
+        // 该纹理的引用（define/uniform），否则 mesh 会带着已销毁纹理继续渲染，
+        // 触发 regl "unbind is not a function" / "reading 'data'" 等连锁崩溃。
+        // Re-resolve the parent every frame: it may be evicted mid-fade and its
+        // texture pooled/disposed. If crossFade becomes null, release the mesh's
+        // reference immediately, otherwise the mesh keeps rendering with a
+        // disposed texture and crashes the regl pipeline.
+        let crossFade: { texture: reshader.Texture2D, offset: number[], scale: number } | null = null;
+        if (fadeProgress < 1 && this.drawingCurrentTiles && !this.drawingChildTiles && !this.drawingParentTiles) {
+            crossFade = this._getCrossFadeParent(tileInfo);
+        }
+        if (crossFade) {
+            opacity = layerOpacity;
+            if (!props._lastCrossFade) {
+                props._lastCrossFade = true;
+                mesh.setDefines({ 'HAS_CROSSFADE': 1 });
+            }
+            if (props._lastFadeParent !== crossFade.texture) {
+                props._lastFadeParent = crossFade.texture;
+                // 关键：必须用 mesh 级 uniform 而非 material.set。
+                // Material.set 默认会在覆盖同名纹理 uniform 时 dispose 旧值
+                // （Material.ts set(k, v, isDispose=true)），而旧值通常是上一个
+                // 父级瓦片的存活纹理（与父级 mesh 的 baseColorTexture 是同一
+                // 实例）——dispose 会删除其 config/_texture，父级 mesh 后续
+                // 渲染即崩溃（setting 'min' / reading 'data' / command 报错）。
+                // mesh 级 uniform 无 dispose 语义，且不改变 material 的
+                // uniform keys（不会触发命令缓存重建）。
+                // CRITICAL: use a mesh-level uniform, NOT material.set.
+                // Material.set disposes the previous texture uniform by
+                // default, which is usually the previous parent tile's live
+                // texture (same instance as its mesh's baseColorTexture).
+                // 关键 2：uniform 值必须是 regl 纹理对象（getREGLTexture）而非
+                // Texture2D 实例。regl 对 sampler uniform 的代码生成：动态路径
+                // 绑定/解绑 value._texture（regl 内层绑定对象，有 bind/unbind）；
+                // 若直接传 Texture2D 实例，regl 静态路径会链接 regl wrapper 本身
+                // （regl.texture() 返回值），而该 wrapper 没有 unbind 方法，
+                // 绘制退出阶段 `.unbind()` 必然抛 "unbind is not a function"。
+                // CRITICAL 2: pass the raw regl texture object, not the Texture2D
+                // instance — regl's static path links the wrapper itself (which
+                // has no unbind) and throws on exit; the dynamic path used by
+                // material textures resolves value._texture (inner binding object
+                // with bind/unbind) and works.
+                const { device } = (this.context as any);
+                mesh.setUniform('fadeParentTexture', crossFade.texture.getREGLTexture(device));
+            }
+            mesh.setUniform('fadeMix', fadeProgress);
+            if (props._lastFadeOffsetX !== crossFade.offset[0] || props._lastFadeOffsetY !== crossFade.offset[1]) {
+                props._lastFadeOffsetX = crossFade.offset[0];
+                props._lastFadeOffsetY = crossFade.offset[1];
+                mesh.setUniform('fadeParentOffset', crossFade.offset);
+            }
+            if (props._lastFadeScale !== crossFade.scale) {
+                props._lastFadeScale = crossFade.scale;
+                mesh.setUniform('fadeParentScale', crossFade.scale);
+            }
+        } else if (props._lastCrossFade) {
+            // 淡入结束 / 不在当前瓦片集合 / 父级中途消失：立即解除对父级纹理的
+            // 引用——父级瓦片随时可能被淘汰、其纹理被回收进纹理池并在池溢出时
+            // 销毁，残留引用会让 mesh 长期持有已销毁纹理。uniform 置 null 并移除
+            // define，悬空引用即释放。
+            // Fade finished / not in current-tile pass / parent evicted mid-fade:
+            // release the parent texture reference immediately.
+            props._lastCrossFade = false;
+            delete props._lastFadeParent;
+            mesh.setUniform('fadeParentTexture', null);
+            mesh.setUniform('fadeParentOffset', null);
+            mesh.setUniform('fadeParentScale', null);
+            mesh.setUniform('fadeMix', null);
+            mesh.setDefines({});
+        }
+
         // Cache opacity per-mesh: only call material.set() when value actually changes.
         // Avoids triggering uniform dirty flags and recomputation every frame.
         // 逐网格缓存透明度：仅当值真正变化时才调用 material.set()，
         // 避免每帧都触发 uniform 脏标记和重复计算。
-        const props = mesh.properties;
         if (props._lastOpacity !== opacity) {
             props._lastOpacity = opacity;
             mesh.material.set('opacity', opacity);
@@ -216,6 +298,37 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
         if ((this as any).getTileFadingOpacity(tileImage) < 1) {
             this.setToRedraw();
         }
+    }
+
+    _getCrossFadeParent(tileInfo: Tile['info']): { texture: reshader.Texture2D, offset: number[], scale: number } | null {
+        const parentTile = this._findParentTile(tileInfo);
+        if (!parentTile || !parentTile.image) {
+            return null;
+        }
+        const parentImage = parentTile.image as any;
+        // 父级纹理在父瓦片首次被 GL 绘制时创建；errored 父级（loadTime === 0）不可用。
+        // texture.config 缺失说明纹理已被销毁（dispose 会 delete config），
+        // 防御纹理池溢出销毁等极端时序，避免把已销毁纹理送进渲染管线。
+        const texture = parentImage.texture as reshader.Texture2D;
+        if (!texture || !texture.config || parentImage.loadTime === 0) {
+            return null;
+        }
+        const pInfo = parentTile.info;
+        const scale = Math.pow(2, tileInfo.z - pInfo.z);
+        if (!Number.isInteger(scale) || scale < 1) {
+            return null;
+        }
+        const offsetX = (tileInfo.x - pInfo.x * scale) / scale;
+        const offsetY = (tileInfo.y - pInfo.y * scale) / scale;
+        // 父级必须完整覆盖本级瓦片（repeat world 等场景下超出覆盖范围则跳过）
+        if (offsetX < 0 || offsetX >= 1 || offsetY < 0 || offsetY >= 1) {
+            return null;
+        }
+        return {
+            texture,
+            offset: [offsetX, offsetY],
+            scale
+        };
     }
 
     _createDebugTexture(tileInfo: Tile['info'], width, height) {
@@ -410,6 +523,36 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
         for (let i = 0; i < skinImages.length; i++) {
             const { tile, texture } = skinImages[i];
             if (!tile.image) {
+                // 这块 skinTexture 已经上传过有效影像（本帧瓦片刚被淘汰或正在
+                // 重新加载）。保留上一帧内容，不要清成透明：地形完全淡入后
+                // 栅格底图不再直接绘制，清空等于在地面上挖一个白洞。
+                // Keep the last uploaded image when the tile is momentarily
+                // evicted/reloading; clearing it exposes the white background.
+                if (skinImages[i].textureReady === true) {
+                    continue;
+                }
+                // createTerrainTexture() returns an uninitialized texture; on
+                // many WebGL drivers sampling it yields solid white, which is
+                // composited onto the terrain as a white tile rectangle.
+                // Upload a transparent placeholder once and mark the entry as
+                // not ready so it is excluded from skin composition entirely.
+                if (skinImages[i].textureReady !== false) {
+                    const config = {
+                        data: new Uint8Array(tileSize * tileSize * 4),
+                        width: tileSize,
+                        height: tileSize,
+                        flipY: true,
+                        premultiplyAlpha: true,
+                        min: 'linear mipmap linear',
+                        mag: 'linear'
+                    };
+                    if (texture.update) {
+                        texture.update(config);
+                    } else {
+                        texture(config);
+                    }
+                    skinImages[i].textureReady = false;
+                }
                 continue;
             }
             // 优化：重用已有的 canvas，避免每帧创建新对象导致 GC 压力
@@ -450,6 +593,7 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
                 //webgl
                 texture(config);
             }
+            skinImages[i].textureReady = true;
 
         }
     }

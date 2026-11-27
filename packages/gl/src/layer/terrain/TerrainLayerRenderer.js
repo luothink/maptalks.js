@@ -359,6 +359,10 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
         const layerSkinImages = [];
         for (let i = 0; i < terrainTiles.length; i++) {
             const { info, image } = terrainTiles[i];
+            // incompleteTiles may carry a null image (terrain data still loading)
+            if (!image) {
+                continue;
+            }
             this._prepareMask(info, image);
             this._debugTile(info, 'renderChildTerrainSkin');
             if (this._prepareChildTerrainSkin(id, info, image, skinImagesToDel)) {
@@ -380,6 +384,9 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
     }
 
     _prepareMask(terrainTileInfo, tileImage) {
+        if (!tileImage) {
+            return;
+        }
         if (!tileImage.mask) {
             tileImage.mask = this._createTerrainMaskTexture(terrainTileInfo, tileImage);
             tileImage.mask.id = terrainTileInfo.id;
@@ -475,12 +482,22 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
         const tiles = [];
         for (let i = 0; i < level0.length; i++) {
             const cachedTile = renderer.getCachedTile(level0[i], false);
-            if (!cachedTile) {
+            // loadTime === 0 表示该瓦片来自 onTileError（加载失败）。
+            //errored 瓦片不可渲染（isRenderable 不含 errored），
+            // 不能作为蒙皮合成来源，否则会向 skin FBO 混入一块空白/失真区域，
+            // 必须回退到父级已加载瓦片。
+            // loadTime === 0 marks a tile cached by onTileError.
+            // (errored tiles are not renderable), an errored tile must not be
+            // composited as skin; fall back to the closest loaded parent tile.
+            const isErroredTile = !!(cachedTile && cachedTile.image && cachedTile.image.loadTime === 0);
+            if (!cachedTile || isErroredTile) {
                 complete = false;
                 // 栅格蒙皮按需加载缺失瓦片；drawTileOnTerrain 图层（如 VectorTile）
                 // 需要完整瓦片上下文，仍由其 getTiles/getSkinTiles 调度，不能直接调用
                 // 栅格式 loadTile，否则会因缺少 extent2d 等字段中断整帧渲染。
-                if (!renderer.drawTileOnTerrain) {
+                // 加载失败的瓦片只回退到父级蒙皮，不做逐帧重试，
+                // 避免 60fps 高频打请求（errored 瓦片按需重载，不无限轮询）。
+                if (!renderer.drawTileOnTerrain && !isErroredTile) {
                     const skinTile = level0[i];
                     const tilesLoading = renderer.tilesLoading;
                     if ((!tilesLoading || !tilesLoading[skinTile.id]) && !renderer._tileQueueIds.has(skinTile.id)) {
@@ -642,21 +659,15 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
         if (!needRefreshSkins) {
             return;
         }
-        if (!terrainTileImage.skin) {
+        const skinCreated = !terrainTileImage.skin;
+        if (skinCreated) {
             terrainTileImage.skin = this._createTerrainSkinTexture();
             this._prepareMask(terrainTileInfo, terrainTileImage);
+            // 新建的 skin FBO 没有任何合成内容；在第一次成功合成蒙皮瓦片之前，
+            // TerrainPainter 会跳过该地形瓦片（无数据瓦片不进渲染集），
+            // 避免采样空白/白色 FBO 在影像上输出一块纯白矩形。
+            terrainTileImage.skinHasContent = false;
         }
-        const layerColors = this.layer.options['colors'];
-        let fboClear = {
-            color: [0, 0, 0, 0],
-            depth: 1,
-            stencil: 0
-        };
-        if (layerColors && layerColors.length) {
-            fboClear.color = [1, 1, 1, 1];
-        }
-        fboClear.framebuffer = terrainTileImage.skin;
-        this.device.clear(fboClear);
 
         this._initSkinShader();
         const enableDebug = this.layer.options.debug;
@@ -678,6 +689,12 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
                 }
                 for (let ii = 0; ii < layerSkinImages.length; ii++) {
                     const { tile, texture, layer } = layerSkinImages[ii];
+                    // Skip skin tiles whose texture has not been uploaded yet;
+                    // compositing an uninitialized texture paints solid white
+                    // rectangles over the terrain while tiles are loading.
+                    if (layerSkinImages[ii].textureReady === false) {
+                        continue;
+                    }
                     const hasOffset = (tile.info.offset[0] || tile.info.offset[1]);
                     if (hasOffset && terrainTileInfo.skinTileIds) {
                         const skinTileIds = terrainTileInfo.skinTileIds[layer.getId()];
@@ -716,6 +733,25 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
                 }
             }
         }
+        // draw_raster 父纹理垫底：在合成当前级蒙皮瓦片之前，
+        // 先把最近的祖先地形瓦片已合成的 skin（FBO）按 UV 映射垫底绘制到整个
+        // FBO，当前级蒙皮瓦片再叠加其上。
+        // 垫底必须始终启用，而不只是 colors 模式：colors 模式下 FBO 以白色
+        // clear，未覆盖区域是纯白矩形；非 colors 模式下 FBO 以透明 clear，
+        // 但地形完全淡入后 GroupGLLayer 会用 terrainOpacity 关掉栅格 skin
+        // layer 的 drawTile，透明像素同样透出地图背景变成白块。
+        // 这正是"打开地形后立刻缩放"出现大面积白块的来源——缩放瞬间本级
+        // 新瓦片尚未加载，蒙皮集合缺项，FBO 被 clear 后大片区域无内容。
+        // parent underlay: always pre-draw the nearest ancestor
+        // terrain tile's composited skin over the whole FBO. A freshly cleared
+        // FBO leaves white holes whenever current-level skin tiles have not
+        // loaded yet (white clear in colors mode, transparent clear + hidden
+        // base layer otherwise).
+        const layerColors = this.layer.options['colors'];
+        const parentSkinMesh = this._getParentTerrainSkinMesh(terrainTileInfo, terrainTileImage, tileSize, skinScale);
+        if (parentSkinMesh) {
+            meshes.unshift(parentSkinMesh);
+        }
         if (enableDebug) {
             const debugMesh = terrainTileImage.skinDebugMesh || new reshader.Mesh(this._skinGeometry);
             debugMesh.setUniform('tileSize', tileSize);
@@ -729,6 +765,19 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
             debugMesh.setUniform('skinDim', [0, 0, 1]);
             debugMeshes.push(debugMesh);
         }
+        // Only clear the skin FBO when there is content to composite into it
+        // (or when it was just created). Clearing it on frames where the skin
+        // tiles are still loading leaves a blank texture that the terrain mesh
+        // then samples -> solid white tile rectangles / flicker.
+        if (skinCreated || meshes.length || (debugMeshes && debugMeshes.length)) {
+            const fboClear = {
+                color: layerColors && layerColors.length ? [1, 1, 1, 1] : [0, 0, 0, 0],
+                depth: 1,
+                stencil: 0,
+                framebuffer: terrainTileImage.skin
+            };
+            this.device.clear(fboClear);
+        }
         if (meshes.length) {
             this._skinScene.setMeshes(meshes);
             try {
@@ -737,16 +786,76 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
                 console.error(terrainTileImage);
                 throw err;
             }
-
+            // 本帧 FBO 中已有真实合成的蒙皮内容，允许地形瓦片上屏。
+            terrainTileImage.skinHasContent = true;
         }
 
         if (debugMeshes && debugMeshes.length && this.layer.options.debug) {
             this._skinScene.setMeshes(debugMeshes);
             this.renderer.render(this._skinShader, null, this._skinScene, terrainTileImage.skin);
+            terrainTileImage.skinHasContent = true;
         }
         if (isSkinReady) {
             terrainTileImage.renderedZoom = map.getZoom();
         }
+    }
+
+    /**
+     * 构造最近祖先地形瓦片 skin 的垫底 mesh。
+     * 祖先 skin FBO 被当作一个伪蒙皮瓦片：uv 0..1 覆盖整个祖先瓦片范围，
+     * skinTileSize 取 tileSize 使 skinDim.z = scale（父子分辨率比），与
+     * computeSkinDimension 的 uv 语义（uv 0..1 ↔ skinTileSize * scale 地形像素）一致。
+     * 一级父瓦片在缩放瞬间常常同样未就绪（甚至被 LRU 淘汰），只回退一级
+     * 会让垫底失效、白块依旧，因此沿祖先链最多向上找 4 级。
+     * Builds an underlay mesh from the nearest ancestor terrain tile whose skin
+     * FBO has already been composited, so a freshly cleared FBO never leaves
+     * white holes while the current-level skin tiles are still loading.
+     * @param terrainTileInfo 当前地形瓦片 info
+     * @param terrainTileImage 当前地形瓦片 image（用于复用垫底 mesh）
+     * @param tileSize 地形瓦片名义尺寸
+     * @param skinScale 目标 skin FBO 的像素/瓦片像素比
+     */
+    _getParentTerrainSkinMesh(terrainTileInfo, terrainTileImage, tileSize, skinScale) {
+        const z = terrainTileInfo.z;
+        if (!z || z <= 0) {
+            return null;
+        }
+        let parentTile = null;
+        for (let diff = 1; diff <= 4; diff++) {
+            const pz = z - diff;
+            if (pz < 0) {
+                break;
+            }
+            const scale = Math.pow(2, diff);
+            const id = this.layer['_getTileId'](Math.floor(terrainTileInfo.x / scale), Math.floor(terrainTileInfo.y / scale), pz);
+            const tile = (this.tilesInView && this.tilesInView[id]) || (this.tileCache && this.tileCache.get(id));
+            const parentImage = tile && tile.image;
+            // 父级必须已合成有效 skin（skinHasContent === true）；errored
+            //（loadTime === 0）父级不可作为合成来源，避免混入空白/失真区域。
+            if (parentImage && parentImage.skin && parentImage.skinHasContent === true &&
+                parentImage.loadTime !== 0 && checkIfFBO(parentImage.skin)) {
+                parentTile = tile;
+                break;
+            }
+        }
+        if (!parentTile) {
+            return null;
+        }
+        // 复用 mesh，避免缩放期间每帧为每个地形瓦片新建 Mesh。
+        let mesh = terrainTileImage.parentSkinMesh;
+        if (!mesh) {
+            mesh = terrainTileImage.parentSkinMesh = new reshader.Mesh(this._skinGeometry);
+        }
+        mesh.setUniform('flipY', 0);
+        mesh.setUniform('skinTexture', parentTile.image.skin);
+        mesh.setUniform('opacity', 1);
+        const skinDim = computeSkinDimension(terrainTileInfo, parentTile, tileSize, tileSize, true, false);
+        mesh.setUniform('skinDim', skinDim);
+        mesh.setUniform('skinScale', skinScale);
+        mesh.setUniform('tileSize', tileSize);
+        mesh.setUniform('x', terrainTileInfo.x);
+        mesh.setUniform('y', terrainTileInfo.y);
+        return mesh;
     }
 
     _createDebugTexture(tileInfo, tileSize, isTemp) {
@@ -974,6 +1083,20 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
         if (!skinCount) {
             return true;
         }
+        // skin FBO 已成功合成过真实蒙皮内容即视为就绪。
+        // 旧实现要求所有 skinLayer 的 skinStatus 全部为 1，但隐藏图层（例如
+        // 默认隐藏的矢量底图）永远不会有瓦片、status 恒为 undefined，于是
+        // getTileOpacity 永远返回 0 → TerrainPainter 跳过全部地形 mesh →
+        // endFrame 的 renderCount 恒为 0 → terrainreadyandrender 永不触发 →
+        // GroupGLLayer 的地形 opacity 永远卡在 0.001（三维地形完全不显示）。
+        // 用 skinHasContent 作为快路径，同时保留下面的逐层检查作为兜底。
+        // A composited skin FBO means the tile is renderable. Requiring every
+        // skin layer (including hidden ones with no tiles) to be flagged ready
+        // deadlocks the terrain fade-in: getTileOpacity stays 0, no mesh reaches
+        // the painter, renderCount stays 0 and terrainreadyandrender never fires.
+        if (tileImage.skinHasContent === true) {
+            return true;
+        }
         if (!tileImage.skinStatus) {
             // 还没有初始化
             return false;
@@ -984,7 +1107,12 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
             return false;
         }
         for (let i = 0; i < skinLayers.length; i++) {
-            if (!tileImage.skinStatus[skinLayers[i].getId()]) {
+            const layer = skinLayers[i];
+            // 隐藏图层不参与蒙皮合成，不能阻塞地形显示
+            if (layer && !layer.isVisible()) {
+                continue;
+            }
+            if (!tileImage.skinStatus[layer.getId()]) {
                 return false;
             }
         }

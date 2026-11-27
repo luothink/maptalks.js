@@ -1252,10 +1252,18 @@ const Canvas = {
                 ctx.lineTo(nextPoint.x, nextPoint.y);
                 ctx.stroke();
             }
-            const grad = ctx.createLinearGradient(preX, preY, currentX, currentY);
-            grad.addColorStop(0, preColor);
-            grad.addColorStop(1, color);
-            ctx.strokeStyle = grad;
+            // when both ends share the same color the gradient is visually
+            // identical to a solid stroke, but creating a CanvasGradient per
+            // segment (n allocations + n addColorStop per frame) is a large
+            // GC/draw cost — use the solid color directly in that case
+            if (preColor === color) {
+                ctx.strokeStyle = color;
+            } else {
+                const grad = ctx.createLinearGradient(preX, preY, currentX, currentY);
+                grad.addColorStop(0, preColor);
+                grad.addColorStop(1, color);
+                ctx.strokeStyle = grad;
+            }
             ctx.beginPath();
             ctx.moveTo(preX, preY);
             ctx.lineTo(currentX, currentY);

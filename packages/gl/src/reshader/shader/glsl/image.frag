@@ -7,6 +7,18 @@ uniform float opacity;
 uniform vec4 baseColor;
 uniform float alphaTest;
 
+//  cross-fade：淡入期间以已加载父级瓦片纹理
+// 作为第二纹理做片元级 mix，进度 0 时整片显示父级内容（而非透出地图背景色），
+// 进度 1 时完全切换到本级瓦片。父级 UV = offset + uv / scale（父级覆盖 2^k 倍面积）。
+// cross-fade: mix the loaded parent tile texture under this tile
+// at fragment level during fade-in; parent UV = offset + uv / scale.
+#ifdef HAS_CROSSFADE
+    uniform sampler2D fadeParentTexture;
+    uniform float fadeMix;
+    uniform vec2 fadeParentOffset;
+    uniform float fadeParentScale;
+#endif
+
 #ifdef HAS_DEBUG
     uniform sampler2D debugTexture;
 #endif
@@ -15,6 +27,11 @@ varying vec2 vTexCoord;
 
 void main() {
     glFragColor = texture2D(baseColorTexture, vTexCoord);
+    #ifdef HAS_CROSSFADE
+        vec2 fadeParentUV = clamp(fadeParentOffset + vTexCoord / fadeParentScale, vec2(0.001), vec2(0.999));
+        vec4 fadeParentColor = texture2D(fadeParentTexture, fadeParentUV);
+        glFragColor = mix(fadeParentColor, glFragColor, fadeMix);
+    #endif
     glFragColor *= baseColor;
     #ifdef HAS_DEBUG
         vec4 debugColor = texture2D(debugTexture, vTexCoord);

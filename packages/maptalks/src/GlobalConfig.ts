@@ -238,6 +238,17 @@ const GlobalConfig = {
     //test env
     isTest: false,
 
+    /**
+     * Maximum automatic retries for errored tiles (exponential backoff,
+     * 0 disables the auto retry. Automatically disabled in
+     * test environments (isTest) to keep test cases deterministic.
+     *
+     * 瓦片加载失败（onTileError）后的自动重试最大次数，按 1s/2s/4s 指数退避
+     * （ errored/expired 重载机制），避免瞬时网络错误
+     * 让瓦片永久停留在失败状态而出现空白洞。0 表示禁用；测试环境自动禁用。
+     */
+    maxErrorTileRetries: 2,
+
     // Diagnostics: detected platform tier
     __platformTier,
 

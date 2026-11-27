@@ -45,13 +45,19 @@ const __isLow = __tier === 'desktop-low' || __tier === 'mobile-low';
  * Duration (ms) of the terrain enable/disable transition.
  * Disabling fades the terrain opacity 1 → 0 before destroying the terrain layer;
  * enabling fades 0 → 1 once the terrain has rendered its first frame.
- * This avoids the abrupt "map turns white then tiles pop in" artifact and
- * mirrors the smooth terrain transitions of maplibre / cesium.
+ * This avoids the abrupt "map turns white then tiles pop in" artifact .
  * 地形开关过渡时长（毫秒）。关闭时先淡出（1 → 0）再销毁地形图层，开启时在地形首帧
- * 渲染完成后淡入（0 → 1）。避免"地图突然变白、再慢慢贴图"的突兀感，与 maplibre /
- * cesium 的平滑地形过渡保持一致。
+ * 渲染完成后淡入（0 → 1）。避免"地图突然变白、再慢慢贴图"的突兀感。
  */
 const TERRAIN_FADE_DURATION = 300;
+
+// Safety net for terrain enable: terrainreadyandrender is emitted only when the
+// terrain painter reports a non-zero renderCount. Any condition that keeps the
+// tile opacity / skin state at zero (e.g. a hidden skin layer) would otherwise
+// leave the terrain permanently at opacity 0.001 -> "terrain not showing".
+// Force the fade-in after this timeout even if the event never arrives.
+// 地形就绪超时保底：防止任何渲染链路异常让地形永久停留在 opacity=0.001。
+const TERRAIN_READY_TIMEOUT = 4000;
 
 const options: GroupGLLayerOptions = {
     renderer : 'gl',
@@ -135,6 +141,8 @@ export default class GroupGLLayer extends maptalks.Layer {
     _terrainFade: { start: number, duration: number, from: number, to: number }
     //@internal
     _terrainReady: boolean
+    //@internal
+    _terrainInitTime: number
     //@internal
     _meterToGLPoint: number
     isGroupGLLayer: true
@@ -667,6 +675,7 @@ export default class GroupGLLayer extends maptalks.Layer {
         // 视为不可见，而默认 opacity=1 又会让底图在首帧被跳过。极小非零值既允许
         // 地形后台预加载，也能保持平面底图连续显示。
         this._terrainReady = false;
+        this._terrainInitTime = maptalks.Util.now();
         terrainLayer._terrainTransitioning = true;
         terrainLayer.config('opacity', 0.001);
         this._updateTerrainSkinLayers();
@@ -726,6 +735,14 @@ export default class GroupGLLayer extends maptalks.Layer {
 
     //@internal
     _updateTerrainFade(): boolean {
+        // 防御性保底：就绪事件依赖 renderCount > 0，任何让瓦片透明度/蒙皮状态
+        // 恒为 0 的条件都会让地形永久卡在 opacity=0.001。超时后强制启动淡入。
+        // Safety net: if terrainreadyandrender never arrives (renderCount stuck
+        // at 0), force the fade-in so terrain is never permanently invisible.
+        if (!this._terrainReady && this._terrainLayer && !this._terrainFade &&
+            maptalks.Util.now() - (this._terrainInitTime || 0) > TERRAIN_READY_TIMEOUT) {
+            this._onTerrainReadyAndRender();
+        }
         const fade = this._terrainFade;
         if (!fade || !this._terrainLayer) {
             return false;
@@ -1207,7 +1224,9 @@ export type SceneShadow = {
 export type ScenePostProcess = {
     enable?: boolean,
     antialias?: {
-        enable?: boolean
+        enable?: boolean,
+        // 默认开启 FXAA 全屏抗锯齿；置 false 只用 framebuffer MSAA
+        fxaa?: boolean
     },
     ssr?: {
         enable?: boolean

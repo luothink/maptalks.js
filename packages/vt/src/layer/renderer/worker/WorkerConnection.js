@@ -41,7 +41,20 @@ export default class WorkerConnection extends maptalks.worker.Actor {
 
     addLayer(cb) {
         const layer = this._layer;
-        const options = layer.getWorkerOptions() || {};
+        const workerOptions = layer.getWorkerOptions() || {};
+        // 内联 GeoJSON 大数据时，跳过对 data 的 JSON 深拷贝。
+        // 180MB 级数据 JSON.stringify + parse 会阻塞主线程数秒并产生双倍内存峰值；
+        // data 直接以引用挂回 options，由 postMessage 的 structured clone 一次性拷贝到 Worker。
+        // 其余 options 仍做 JSON 深拷贝，用于剥离函数/循环引用，保持与旧行为一致。
+        const raw = workerOptions.data;
+        const inlineData = raw && typeof raw !== 'string' && !raw.url;
+        let options;
+        if (inlineData) {
+            options = JSON.parse(JSON.stringify(extend({}, workerOptions, { data: null })));
+            options.data = raw;
+        } else {
+            options = JSON.parse(JSON.stringify(workerOptions));
+        }
         const layerId = this._workerLayerId, type = layer.getJSONType();
         const data = {
             mapId: this._mapId,
@@ -49,7 +62,7 @@ export default class WorkerConnection extends maptalks.worker.Actor {
             command: 'addLayer',
             params: {
                 type: type,
-                options: JSON.parse(JSON.stringify(options))
+                options: options
             }
         };
         if (this._isDedicated) {

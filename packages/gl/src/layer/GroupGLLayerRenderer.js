@@ -71,6 +71,23 @@ class GroupGLLayerRenderer extends CanvasCompatible(LayerAbstractRenderer) {
         this.prepareCanvas();
         this.layer._updatePolygonOffset();
         this['_toRedraw'] = false;
+        // 消费子层的重绘请求：本帧即将全量渲染所有子层，render() 之前收到的
+        // _toRedraw 请求都已满足。若不清除，子层（如矢量切片管网）的一次性
+        // _toRedraw 置位将永远无人消费——顶层 drawLayers 只消费顶层 layer 的
+        // 标志，gl 子层的标志没有任何清理路径，testIfNeedRedraw 便每帧返回
+        // true，造成缩放停止后整个 GL 场景呼吸式持续重绘。
+        // Consume child layers' _toRedraw: this frame repaints every child layer,
+        // so all requests made before it are satisfied. Child-layer flags would
+        // otherwise never be cleared (top-level drawLayers only consumes the top
+        // layer's flag), making testIfNeedRedraw return true forever and causing
+        // perpetual "breathing" repaints after a zoom ends.
+        const layers = this._getLayers();
+        for (let i = 0, len = layers.length; i < len; i++) {
+            const r = layers[i] && layers[i].getRenderer();
+            if (r && r['_toRedraw']) {
+                r['_toRedraw'] = false;
+            }
+        }
         this._renderChildLayers('render', args);
         this._renderOutlines();
         this._postProcess();
@@ -441,6 +458,17 @@ class GroupGLLayerRenderer extends CanvasCompatible(LayerAbstractRenderer) {
         const layers = this._getLayers();
         for (const layer of layers) {
             if (!layer) {
+                continue;
+            }
+            // 跳过不可见子层：drawLayers 不会绘制它，其渲染器上的 _toRedraw
+            // 请求永远得不到消费清零。若让隐藏子层参与本判定，一条陈旧的
+            // _toRedraw（例如隐藏的标注/蒙皮层）就会让 GroupGLLayer 每帧
+            // 全量重绘所有子层（含 three.js 场景），空闲时帧率骤降。
+            // Skip invisible child layers: drawLayers skips them, so their
+            // _toRedraw flag is never consumed. A stale flag on a hidden
+            // layer (labels/skin) would otherwise force a full-scene repaint
+            // every frame and tank the idle FPS.
+            if (!layer.isVisible()) {
                 continue;
             }
             const renderer = layer.getRenderer();
@@ -1399,15 +1427,17 @@ class GroupGLLayerRenderer extends CanvasCompatible(LayerAbstractRenderer) {
         // const noAaTex = this._noaaDrawCount && this._getFBOColor(this._noAaFBO);
         // const pointTex = this._pointDrawCount && this._getFBOColor(this._pointFBO);
 
-        // const enableFXAA = config.antialias && config.antialias.enable && (config.antialias.fxaa || config.antialias.fxaa === undefined);
-
-        // 2024-10-09 disable fxaa to ensure layer's render order except for ssr/bloom/outline, maptalks/issues#750
+        // FXAA 现在只是一个纯全屏滤波 pass：图层统一以 'default' 模式绘制到
+        // _targetFBO（见 _renderChildLayers），不会像早期 'fxaa' renderMode 那样
+        // 过滤图层，maptalks/issues#750 的图层顺序问题不再存在。
+        // 由业务显式开启 sceneConfig.postProcess.antialias.enable 才生效，
+        // 可用 antialias.fxaa=false 单独关闭以保留旧行为。
+        const antialiasConfig = config.antialias;
+        const enableFXAA = +(!!(antialiasConfig && antialiasConfig.enable && antialiasConfig.fxaa !== false));
         this._postProcessor.fxaa(
             postFBO,
             tex,
-            0,//+(!hasPost && enableAntialias),
-            // +!!enableFXAA,
-            // 1,
+            enableFXAA,
             +!!(config.toneMapping && config.toneMapping.enable),
             +!!(!hasPost && config.sharpen && config.sharpen.enable),
             map.getDevicePixelRatio(),

@@ -27,6 +27,12 @@ export default class GeoJSONLayerWorker extends BaseLayerWorker {
         if (!options.extent) {
             options.extent = 8192;
         }
+        // GeoJSONVectorTileLayer 的完整要素集合始终保留在
+        // 主线程 _idMaps 中，瓦片回传只需 feature id 即可在主线程按 id 水合出完整要素
+        // （geometry/properties 均来自原始 GeoJSON，质量高于 MVT 瓦片坐标）。
+        // 因此 Worker 端跳过 featuresTypeArray（每瓦片全量 JSON 编码，含 MVT 几何）
+        // 与 compactStore 的构建和传输，见 BaseLayerWorker._sendTileData。
+        this._hydratableFeatures = true;
         this.setData(options.data, cb);
     }
 

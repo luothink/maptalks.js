@@ -85,10 +85,18 @@ export function updateFilter(mesh: reshader.Mesh, map: maptalks.Map, res: number
     const dpr = cache ? cache.devicePixelRatio : map.getDevicePixelRatio();
     const minFilter = getTexMinFilter(map, zoom, isZoomingOrSettling);
 
+    // 纹理可能已被销毁（dispose 会 delete config，例如纹理池溢出回收），
+    // 此时不更新过滤器且不清除 properties.minFilter 缓存，下一帧重试。
+    // The texture may have been disposed (dispose deletes config, e.g. texture
+    // pool overflow); skip the update and keep the cached filter so the next
+    // frame can retry with a live texture.
+    const canFilter = (t: any) => t && t.config;
     if (mesh.properties.minFilter !== minFilter) {
         const baseColorTexture = (mesh.material.get('baseColorTexture') as any);
-        baseColorTexture.setMinFilter(minFilter);
-        mesh.properties.minFilter = minFilter;
+        if (canFilter(baseColorTexture)) {
+            baseColorTexture.setMinFilter(minFilter);
+            mesh.properties.minFilter = minFilter;
+        }
     }
     const resized = map.getResolution() !== res;
 
@@ -113,8 +121,10 @@ export function updateFilter(mesh: reshader.Mesh, map: maptalks.Map, res: number
     }
     if (mesh.properties.magFilter !== magFilter) {
         const baseColorTexture = (mesh.material.get('baseColorTexture') as any);
-        baseColorTexture.setMagFilter(magFilter);
-        mesh.properties.magFilter = magFilter;
+        if (canFilter(baseColorTexture)) {
+            baseColorTexture.setMagFilter(magFilter);
+            mesh.properties.magFilter = magFilter;
+        }
     }
 }
 

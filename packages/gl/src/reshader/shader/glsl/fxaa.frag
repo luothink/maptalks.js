@@ -5,9 +5,11 @@
    unsupported by WebGL. */
 
 #define SHADER_NAME FXAA
-// #define FXAA_REDUCE_MIN   (1.0/ 128.0)
-// #define FXAA_REDUCE_MUL   (1.0 / 8.0)
-// #define FXAA_SPAN_MAX     8.0
+#define FXAA_REDUCE_MIN   (1.0 / 128.0)
+#define FXAA_REDUCE_MUL   (1.0 / 8.0)
+#define FXAA_SPAN_MAX     8.0
+#define FXAA_EDGE_MIN     0.0312
+#define FXAA_EDGE_MAX     0.125
 
 precision mediump float;
 
@@ -61,6 +63,59 @@ vec4 readFXAATexture(vec2 uv) {
 
 }
 
+// FXAA 3.11 console-style edge blur.
+// 纹理中的颜色是预乘 alpha 的：亮度差检测直接用 rgb，最终保留中心像素的
+// alpha 并把 rgb 钳制在 alpha 内，避免半透明区域出现亮边/黑边。
+// 低对比区域直接提前返回，防止文字、图标等高频细节被整屏模糊。
+vec4 applyFXAA(vec2 uv) {
+    vec2 inverseVP = vec2(1.0) / resolution;
+    vec4 texColor = readFXAATexture(uv);
+    if (texColor.a < 0.001) {
+        return texColor;
+    }
+
+    vec3 rgbNW = readFXAATexture(uv + vec2(-1.0, -1.0) * inverseVP).rgb;
+    vec3 rgbNE = readFXAATexture(uv + vec2(1.0, -1.0) * inverseVP).rgb;
+    vec3 rgbSW = readFXAATexture(uv + vec2(-1.0, 1.0) * inverseVP).rgb;
+    vec3 rgbSE = readFXAATexture(uv + vec2(1.0, 1.0) * inverseVP).rgb;
+
+    const vec3 luma = vec3(0.299, 0.587, 0.114);
+    float lumaNW = dot(rgbNW, luma);
+    float lumaNE = dot(rgbNE, luma);
+    float lumaSW = dot(rgbSW, luma);
+    float lumaSE = dot(rgbSE, luma);
+    float lumaM = dot(texColor.rgb, luma);
+    float lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
+    float lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
+
+    // 低对比度像素（平坦区域）不做任何混合
+    if (lumaMax - lumaMin < max(FXAA_EDGE_MIN, lumaMax * FXAA_EDGE_MAX)) {
+        return texColor;
+    }
+
+    vec2 dir;
+    dir.x = -((lumaNW + lumaNE) - (lumaSW + lumaSE));
+    dir.y = ((lumaNW + lumaSW) - (lumaNE + lumaSE));
+    float dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) *
+                          (0.25 * FXAA_REDUCE_MUL), FXAA_REDUCE_MIN);
+    float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
+    dir = clamp(dir * rcpDirMin, vec2(-FXAA_SPAN_MAX), vec2(FXAA_SPAN_MAX)) * inverseVP;
+
+    vec4 rgbA = 0.5 * (
+        readFXAATexture(uv + dir * (1.0 / 3.0 - 0.5)) +
+        readFXAATexture(uv + dir * (2.0 / 3.0 - 0.5)));
+    vec4 rgbB = rgbA * 0.5 + 0.25 * (
+        readFXAATexture(uv + dir * -0.5) +
+        readFXAATexture(uv + dir * 0.5));
+    float lumaB = dot(rgbB.rgb, luma);
+
+    vec4 result = (lumaB < lumaMin || lumaB > lumaMax) ? rgbA : rgbB;
+    result.a = texColor.a;
+    result.rgb = min(result.rgb, vec3(result.a));
+    return result;
+}
+
+/* Legacy FXAA (kept as reference, superseded by applyFXAA above):
 // vec4 applyFXAA(vec2 fragCoord)
 // {
 //     vec4 color;
@@ -106,6 +161,7 @@ vec4 readFXAATexture(vec2 uv) {
 //       color = rgbB;
 //   return color;
 // }
+*/
 
 //---------------sharpen-----------------------
 vec3 sharpColorFactor(const in vec3 color, const float sharp) {
@@ -185,7 +241,7 @@ void main() {
     gTexCoord = vTexCoord;
     vec4 color;
     if (enableFXAA == 1.0) {
-        // color = applyFXAA(gTexCoord * resolution);
+        color = applyFXAA(gTexCoord);
     } else {
         color = readFXAATexture(vTexCoord);
     }

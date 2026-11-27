@@ -128,7 +128,7 @@ void main() {
         float blur = lineBlur;
     #endif
 
-    // 与 MapLibre line.fragment.glsl 保持一致：
+    // 与 line.fragment.glsl 保持一致：
     // blur = (line-blur + 1/devicePixelRatio) * gammaScale
     // 默认 line-blur=0 时仍有 1 像素抗锯齿边缘
     // 注意使用上面已经过 HAS_PATTERN 调整的 blur，而不是原始 lineBlur
@@ -235,8 +235,13 @@ void main() {
         perspectiveAlpha = clamp(cameraToCenterDistance * 1.5 / distance(vVertex, cameraPosition), 0.0, 1.0);
     }
 
-    if (blendSrcIsOne == 1.0) {
-        gl_FragColor.rgb *= gl_FragColor.a;
+    // color 在上面的 AA 计算中已整体乘过 coverage(alpha)，等价于对 rgb 做过一次
+    // 预乘（与 WGSL line_frag、line.fragment.glsl 一致）。
+    // blendSrc='one' 时不能再乘 gl_FragColor.a：否则边缘像素 rgb 会变成 alpha^2，
+    // 细线发暗、抗锯齿边缘发硬，正是矢量样式颜色"粗糙"的主要来源。
+    // blendSrc='src alpha' 时需要把预乘过的 rgb 还原为直通颜色，由混合方程完成预乘。
+    if (blendSrcIsOne != 1.0) {
+        gl_FragColor.rgb /= max(gl_FragColor.a, 1.0 / 255.0);
     }
 
     gl_FragColor *= perspectiveAlpha;

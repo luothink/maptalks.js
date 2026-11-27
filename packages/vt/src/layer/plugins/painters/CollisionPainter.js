@@ -967,6 +967,18 @@ export default class CollisionPainter extends BasicPainter {
                 delete mesh._fadeOutStartTime;
                 continue;
             }
+            // 瓦片既非前景也非背景：已被 LRU retire/淘汰，不会再变前景，也不再
+            // 参与 isBackTile 渐隐。若保留在 _zoomEndMeshes 中，_fadeOutStartTime
+            // 永远不会被设置（960 行只对 backTile 设置），渐隐永不过期 →
+            // updateCollision 每帧 setToRedraw → 缩放停止后整层每帧重绘，
+            // 表现为呼吸式闪烁和抖动。mesh 本体保留在 scene 中由 stale 清理处理。
+            // Tiles that are neither foreground nor backTile have been retired:
+            // their fade-out would never start (start time is only set for
+            // backTiles), so they'd stay in _zoomEndMeshes forever and force a
+            // full repaint every frame after the zoom ends ("breathing" flicker).
+            if (!mesh._fadeOutStartTime && !renderer.isBackTile(tileInfo.id)) {
+                continue;
+            }
             if (mesh._fadeOutStartTime && (timestamp - mesh._fadeOutStartTime > fadeOutDelay + fadingDuration)) {
                 // 渐隐完成：仅从 _zoomEndMeshes 中移除，mesh 保留在 scene 中，
                 // 由瓦片 retire 时正常清理。不能调用 scene.removeMesh 永久移除 mesh：

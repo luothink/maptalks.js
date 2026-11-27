@@ -28,8 +28,7 @@ const DEFAULT_PARSE_TIME_BUDGET_PER_FRAME = 8;
 const PARSING_TILE_TIMEOUT_MS = 10000;
 // 交互（拖拽/缩放/旋转）期间主线程每帧解析瓦片的时间上限（ms）。
 // 解析（_parseTileData / convertToPainterFeatures / onTileLoad 几何构建）全部发生在主线程，
-// 会与交互渲染争夺同一帧的预算；参考 mapbox-gl-js / maplibre-gl-js 的做法（瓦片解析在 worker、
-// 主线程只做 GPU 上传），交互帧把预算优先留给渲染，空闲后再全速解析补齐瓦片，
+// 会与交互渲染争夺同一帧的预算；（瓦片解析在 worker、主线程只做 GPU 上传），交互帧把预算优先留给渲染，空闲后再全速解析补齐瓦片，
 // 从而避免拖拽/缩放时因单帧解析超时导致掉帧、卡顿。
 const INTERACTION_PARSE_TIME_BUDGET_MS = 3;
 const EMPTY_ARRAY = [];
@@ -40,7 +39,7 @@ const EMPTY_ARRAY = [];
  *
  * 背景：`Object.keys(obj).length` 在每帧热路径（瓦片渲染主循环）会被调用多次，
  * 每次都会新建一个键数组（视口瓦片 / 加载中瓦片可达数十~上百项），
- * 造成持续的 GC 压力。参考 mapbox-gl / maplibre-gl 的做法（热路径避免分配），
+ * 造成持续的 GC 压力。（热路径避免分配），
  * 改用 for-in 直接计数。
  */
 function countKeys(obj) {
@@ -498,6 +497,15 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
     }
 
     _drawTiles(tiles, parentTiles, childTiles, placeholders, context) {
+        // 每帧修剪淡入登记：已不在瓦片缓存中的瓦片（平移/缩放出视图、被淘汰）
+        // 清除其淡入系数，避免登记表随时间无限增长。
+        if (this._tileFadeOpacity) {
+            for (const id in this._tileFadeOpacity) {
+                if (!this.tileCache.has(id)) {
+                    delete this._tileFadeOpacity[id];
+                }
+            }
+        }
         super['_drawTiles'](tiles, parentTiles, childTiles, placeholders, context);
         if (this._prevTilesInView) {
             if (!Object.keys(this._prevTilesInView).length) {
@@ -922,7 +930,7 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
         // 每帧重置解析配额：图层配置优先，其次全局 maxTileParsePerFrame。
         // 【性能】交互期间不再放大解析配额，且收紧主线程解析时间预算：
         // 解析是主线程 CPU 工作，交互帧只保留很小的时间片用于解析，
-        // 把帧预算优先留给渲染（对齐 mapbox/maplibre "worker 解析 + 主线程上传" 的策略）；
+        // 把帧预算优先留给渲染（"worker 解析 + 主线程上传" 的策略）；
         // 交互结束后（空闲/宽限期）再全速解析，尽快把积压瓦片补齐。
         let baseLimit = Math.max(1,
             this.layer.options['tileParseLimitPerFrame'] != null
@@ -996,13 +1004,25 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
             return;
         }
         if (err) {
-            if (err.status && (err.status === 404 || err.status === 204)) {
-                //只处理404
-                for (let i = 0; i < tiles.length; i++) {
-                    const tileInfo = tiles[i];
-                    this.onTileError(EMPTY_VECTOR_TILE, tileInfo);
-                }
-
+            // tile.state = 'errored'：此前非 404/204 的错误
+            // （5xx、断网、超时等）被 return 静默吞掉——瓦片永久停留在
+            // tilesLoading，不进 errored 缓存，既没有父级垫底也没有退避重试，
+            // 区域露底且无法恢复。现统一走 onTileError：进入 errored 缓存
+            // （loadTime === 0）→ 基类指数退避自动重试（GlobalConfig.
+            // maxErrorTileRetries）+ fade/失败瓦片父级垫底，与栅格/terrain 对齐。
+            // Previously only 404/204 reached onTileError; other errors left the
+            // tile stuck in tilesLoading forever with no parent fallback and no
+            // retry. Route all errors through onTileError to enter the errored
+            // cache and inherit the base-class retry + parent-underlay behavior.
+            const status = err.status;
+            const isTileMissing = status === 404 || status === 204;
+            for (let i = 0; i < tiles.length; i++) {
+                // 每个失败瓦片使用独立对象，避免共享 EMPTY_VECTOR_TILE 导致
+                // loadTime/_errorRetryCount 状态互相污染（影响基类退避重试计数）。
+                // Use a per-tile object so loadTime / retry-count bookkeeping
+                // isn't shared across concurrently errored tiles.
+                const tileInfo = tiles[i];
+                this.onTileError(isTileMissing ? EMPTY_VECTOR_TILE : { _empty: true }, tileInfo);
             }
             return;
         }
@@ -2360,6 +2380,24 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
             this._lastBackgroundTileOpacity = this._backgroundTileOpacity || 0.3;
         } else {
             renderContext.tileOpacity = 1.0;
+        }
+        // tile fade：fadeAnimation 开启时，新到达的当前瓦片按
+        // getTileFadingOpacity（smoothstep，fadeDuration 默认 300ms）逐帧淡入，
+        // 而不是硬切上屏。透明度按瓦片 id 登记到 _tileFadeOpacity，由
+        // Painter.callShader 在 current 阶段按瓦片分组应用 layerOpacity，
+        // 无需逐 mesh 属性更新。地形蒙皮阶段不参与（透明度由 terrain 渲染器控制）。
+        // tile fade: register per-tile fade opacity so the
+        // painter can fade current tiles in smoothly instead of popping them in.
+        if (!this.isRenderingTerrainSkin) {
+            if (!this._tileFadeOpacity) {
+                this._tileFadeOpacity = {};
+            }
+            const tileFade = this.getTileFadingOpacity(tileData);
+            if (tileFade < 1) {
+                this._tileFadeOpacity[tileInfo.id] = tileFade;
+            } else if (this._tileFadeOpacity[tileInfo.id] !== undefined) {
+                delete this._tileFadeOpacity[tileInfo.id];
+            }
         }
         if (isRenderingTerrain && parentContext && parentContext.terrainMaskFBO) {
             parentContext.terrainMaskFBO.clearTerrainMask();

@@ -81,7 +81,17 @@ abstract class MapRenderer extends Class {
         const running = this._handlerQueue;
         this._handlerQueue = [];
         for (let i = 0, l = running.length; i < l; i++) {
-            running[i]();
+            // 单个帧回调异常不应中断整个队列：动画播放器的下一帧排程、滚轮
+            // 缩放的状态推进、UI 更新等均经由此队列分发，任一回调抛出异常
+            // 会让后续回调全部丢失，造成动画卡死/交互失效。
+            // A single callback failure must not abort the whole queue
+            // (animation scheduling, wheel-zoom state machine, UI updates all
+            // go through this queue).
+            try {
+                running[i]();
+            } catch (err) {
+                console.error('[maptalks] frame callback error:', err);
+            }
         }
     }
 

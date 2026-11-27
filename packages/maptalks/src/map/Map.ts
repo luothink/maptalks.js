@@ -3055,6 +3055,9 @@ export function mapViewEqual(view1: MapViewType, view2: MapViewType, strict?: bo
     if (!view1 || !view2) {
         return false;
     }
+    // strict mode relies on exact JSON equality (e.g. click handling compares the
+    // exact view snapshot taken at mousedown); the stringify only runs on low
+    // frequency paths (click / animation start) so it is kept for correctness.
     try {
         const str1 = JSON.stringify(view1);
         const str2 = JSON.stringify(view2);

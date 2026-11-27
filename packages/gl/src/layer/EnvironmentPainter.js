@@ -43,6 +43,12 @@ class EnvironmentPainter {
     }
 
     dispose() {
+        const map = this.getMap();
+        if (map) {
+            // remove the listener registered in _init, otherwise the old painter
+            // (holding regl/layer references) leaks after GroupGLLayer rebuild
+            map.off('updatelights', this.update, this);
+        }
         this._shader.dispose();
         disposeIBLTextures(this._iblTexes);
         delete this._shader;

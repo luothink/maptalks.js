@@ -208,7 +208,7 @@ export default class PostProcess {
 
     fxaa(fbo, source, enableFXAA, enableToneMapping, enableSharpen, pixelRatio, sharpFactor,
         textureOutline, highlightFactor, outlineFactor, outlineWidth, outlineColor) {
-        if (fbo && (fbo.width !== source.fbo || fbo.height !== source.height)) {
+        if (fbo && (fbo.width !== source.width || fbo.height !== source.height)) {
             fbo.resize(source.width, source.height);
         }
         const shaderDefines = {};

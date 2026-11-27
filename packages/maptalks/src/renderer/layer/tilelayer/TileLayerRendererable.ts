@@ -38,7 +38,7 @@ const EMPTY_ARRAY = [];
  *
  * 背景：`Object.keys(x).length` 在每帧热路径（_drawTiles / _getTilesInCurrentFrame）中
  * 会被调用多次，每次都会新建一个键数组（视口瓦片数十~上百项），形成持续的 GC 压力。
- * 参考 mapbox-gl / maplibre-gl 的做法（热路径避免分配），改用 for-in 直接计数。
+ * 热路径避免分配，改用 for-in 直接计数。
  */
 function countKeys(obj: any): number {
     if (!obj) {
@@ -462,6 +462,29 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
 
                                 if (this.isTileComplete(cached)) {
                                     tiles.push(cached);
+                                    //（tile_manager 的 retain 父级 + draw_raster
+                                    // 的父纹理垫底）：以下两类瓦片下方都需要保留最近已加载
+                                    // 的父级瓦片，否则会透出地图背景色：
+                                    // 1) 正在淡入的当前瓦片 —— 让淡入混合发生在影像之上
+                                    // 2) 加载失败的瓦片（loadTime === 0 标记 onTileError 缓存）
+                                    //    errored 瓦片不可渲染（isRenderable
+                                    //    不含 errored），由保留的已加载父级垫底，避免该区域
+                                    //    永久露底。
+                                    // 地形模式下由 terrain 蒙皮自身的父级回退负责，避免双重叠加。
+                                    if (!terrainTileMode && cached.image) {
+                                        const needParentUnderlay = this.isTileFadingIn(cached.image) ||
+                                            ((cached.image as any).loadTime === 0 && !this._isLoadingTile(tileId));
+                                        if (needParentUnderlay) {
+                                            const parentTile = this._findParentTile(tile);
+                                            if (parentTile && this.isTileComplete(parentTile)) {
+                                                const parentId = parentTile.info.id;
+                                                if (parentKeys[parentId] === undefined) {
+                                                    parentKeys[parentId] = parentTiles.length;
+                                                    parentTiles.push(parentTile);
+                                                }
+                                            }
+                                        }
+                                    }
                                 } else {
                                     tileLoading = true;
                                     if (terrainTileMode) {
@@ -1968,6 +1991,27 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                 tileImage.fetchErrorTime = now();
             }
             this.removeTileLoading(tileInfo);
+            // errored 瓦片按指数退避自动重载（tile.ts 的
+            // expired/error 重试机制），瞬时网络错误 / 网关抖动不会让瓦片
+            // 永久停留在"加载失败"状态（表现为空白洞或白色占位）。
+            // retry errored tiles with exponential backoff so
+            // transient network failures don't leave a permanent hole.
+            // isTest 环境下禁用自动重试，保证用例确定性。
+            const maxErrorTileRetries = GlobalConfig.maxErrorTileRetries;
+            if (!GlobalConfig.isTest && maxErrorTileRetries > 0) {
+                const errorRetries = ((tileImage as any)._errorRetryCount || 0) + 1;
+                if (errorRetries <= maxErrorTileRetries) {
+                    (tileImage as any)._errorRetryCount = errorRetries;
+                    const backoff = Math.min(1000 * Math.pow(2, errorRetries - 1), 8000);
+                    setTimeout(() => {
+                        if (!this.layer || !this.getMap()) {
+                            return;
+                        }
+                        // 经 loadTileQueue 重新发起请求并正确登记 tilesLoading
+                        this.loadTileQueue([tileInfo]);
+                    }, backoff);
+                }
+            }
             this._addTileToCache(tileInfo, tileImage);
             this.setToRedraw();
             /**

@@ -278,7 +278,22 @@ class Player {
         } else if (this.playState === 'running') {
             this.currentTime = elapsed;
             if (onFrame) {
-                onFrame(frame);
+                // 帧回调内部会触发地图/图层的同步渲染（Map.Anim 的 onFrame →
+                // _setBearing/_setPrjCenter → _renderLayers）。若渲染抛出异常，
+                // 下方的 _framer 下一帧排程将不会执行，播放器会永久停留在
+                // running 状态，map.isAnimating() 恒为 true，表现为旋转/缩放
+                // 动画后地图无法交互（卡死）。捕获异常并继续推进状态机，
+                // 保证动画总能正常结束；错误通过 console.error 暴露。
+                // The frame callback triggers synchronous map/layer rendering.
+                // An exception here would skip scheduling the next frame below,
+                // leaving the player stuck in 'running' forever (isAnimating()
+                // always true, map interactions frozen). Catch and keep the
+                // state machine running so animations always terminate.
+                try {
+                    onFrame(frame);
+                } catch (err) {
+                    console.error('[maptalks] animation frame error:', err);
+                }
             }
             this._framer(() => {
                 if (this.playState !== 'running') {

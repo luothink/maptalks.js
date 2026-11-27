@@ -131,7 +131,11 @@ const defaultOptions: VectorTileLayerOptionsType = {
     pyramidMode: 1,
     styleScale: 1,
     enableAltitude: true,
-    fadeAnimation: false,
+    // fadeDuration（默认 300ms）对所有 source 生效，矢量瓦片
+    // 新瓦片平滑淡入而非硬切上屏。设为 false 可恢复旧的瞬时切换行为。
+    // vector tiles fade in over fadeDuration instead of
+    // popping in when loaded.
+    fadeAnimation: true,
 
     debugTileData: false,
     fetchOptions: null,

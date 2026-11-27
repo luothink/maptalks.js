@@ -264,11 +264,20 @@ export default class BaseLayerWorker {
         if (!pointOnly && features) {
             const isDefault = this.options.features === true;
             const onlyId = this.options.features === "id";
+            // GeoJSONVectorTileLayer（_hydratableFeatures）：
+            // 主线程持有完整 GeoJSON（_idMaps），按 id 水合即可还原完整要素，
+            // 无需为 features:true 每瓦片 encodeJSON 一份含 MVT 几何的全量副本，
+            // 也无需构建/传输 compactStore（该图层不走 Proxy 列式回源路径）。
+            // 数据仅在 Worker 与主线程间各保留一份，主线程不产生
+            // per-feature 的 JS 对象副本，瓦片只回传渲染所需的二进制几何 + id。
+            const hydratable = !!this._hydratableFeatures;
 
-            const needFullFeatureJSON = shouldEncodeFullFeatures(
-                this.options.features,
-                context
-            ) || isDefault; // Encode full features for default (features: true) to avoid passing geometry as JS objects
+            const needFullFeatureJSON = !hydratable && (
+                shouldEncodeFullFeatures(
+                    this.options.features,
+                    context
+                ) || isDefault
+            ); // Encode full features for default (features: true) to avoid passing geometry as JS objects
 
             let uint8Array;
             if (needFullFeatureJSON) {
@@ -287,7 +296,7 @@ export default class BaseLayerWorker {
             }
 
             let compactStore = null;
-            if (onlyId || isDefault) {
+            if (!hydratable && (onlyId || isDefault)) {
                 compactStore = this._createCompactStore(features);
                 if (isDefault) {
                     // Transfer compactStore to main thread for synchronous property access
@@ -305,12 +314,17 @@ export default class BaseLayerWorker {
                 }
             }
 
-            if (onlyId || uint8Array) {
+            if (onlyId || uint8Array || (hydratable && isDefault)) {
                 let missingIdCount = 0;
                 for (const index in features) {
                     const featureData = features[index];
                     if (uint8Array) {
                         //删除geometry,已经包含在featuresTypeArray
+                        delete featureData.geometry;
+                    } else if (hydratable && isDefault) {
+                        // 可水合图层没有 featuresTypeArray 承载几何，直接删除几何对象，
+                        // 避免结构化克隆把整份 MVT 几何以 JS 对象形式复制到主线程；
+                        // 主线程按 id 水合时使用原始 GeoJSON 的真实几何。
                         delete featureData.geometry;
                     }
                     if (onlyId) {

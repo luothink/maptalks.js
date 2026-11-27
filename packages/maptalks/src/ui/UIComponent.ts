@@ -97,6 +97,8 @@ class UIComponent extends Eventable(Class) {
     //@internal
     _autoPanId: NodeJS.Timeout;
     //@internal
+    _hideTimeoutId: NodeJS.Timeout;
+    //@internal
     _domContentRect: { width: number, height: number };
     //@internal
     _size: Size;
@@ -425,7 +427,11 @@ class UIComponent extends Eventable(Class) {
             dom.offsetHeight;
             /* eslint-enable no-unused-expressions */
             dom.style[TRANSITION] = anim.transition;
-            setTimeout(() => {
+            if (this._hideTimeoutId) {
+                clearTimeout(this._hideTimeoutId);
+            }
+            this._hideTimeoutId = setTimeout(() => {
+                this._hideTimeoutId = null;
                 dom.style.display = 'none';
                 this.fire('hide');
             }, this.options['animationDuration']);
@@ -462,6 +468,15 @@ class UIComponent extends Eventable(Class) {
      */
     remove() {
         delete this._mapEventsOn;
+        // clear pending timers so callbacks do not fire on a removed owner
+        if (this._autoPanId) {
+            clearTimeout(this._autoPanId);
+            this._autoPanId = null;
+        }
+        if (this._hideTimeoutId) {
+            clearTimeout(this._hideTimeoutId);
+            this._hideTimeoutId = null;
+        }
         if (!this._owner) {
             return this;
         }

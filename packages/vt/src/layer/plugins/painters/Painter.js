@@ -627,7 +627,20 @@ class Painter {
         const lastLevel = lastMesh && lastMesh.properties ? lastMesh.properties.level : 0;
         this._bgOpacityFactor = 1.0;
         if (firstLevel === 0) {
-            this.callCurrentTileShader(uniforms, context);
+            // tile fade：当前瓦片淡入期间按瓦片分组应用
+            // layerOpacity（透明度来自 renderer._tileFadeOpacity，瓦片级 smoothstep），
+            // 完全不透明分组先绘制、淡入分组按透明度升序，分组量化到 1/16
+            // 步长以限制 draw call 数量。无淡入瓦片时保持单次渲染调用不变。
+            const fadeGroups = this._getCurrentTileFadeGroups(meshes);
+            if (fadeGroups) {
+                for (let i = 0; i < fadeGroups.length; i++) {
+                    this._bgOpacityFactor = fadeGroups[i].opacity;
+                    this.callCurrentTileShader(uniforms, context, fadeGroups[i].meshes);
+                }
+                this._bgOpacityFactor = 1.0;
+            } else {
+                this.callCurrentTileShader(uniforms, context);
+            }
         }
 
         const renderer = this.layer.getRenderer();
@@ -639,12 +652,63 @@ class Painter {
         this._bgOpacityFactor = 1.0;
     }
 
-    callCurrentTileShader(uniforms, context) {
+    _getCurrentTileFadeGroups(meshes) {
+        // 能力检测：子类覆盖了 callRenderer / callCurrentTileShader 且未透传
+        // 分组子集参数时（如 TextPainter / HeatmapPainter），退回整体渲染，
+        // 避免在分组循环中重复绘制整个 scene。
+        if (this.callRenderer.length < 4 || this.callCurrentTileShader.length < 3) {
+            return null;
+        }
+        const renderer = this.layer && this.layer.getRenderer();
+        const fadeMap = renderer && renderer._tileFadeOpacity;
+        if (!fadeMap) {
+            return null;
+        }
+        const groups = [];
+        const groupMap = {};
+        let fullGroup = null;
+        let hasFading = false;
+        for (let i = 0, len = meshes.length; i < len; i++) {
+            const mesh = meshes[i];
+            if (!mesh || !mesh.properties || mesh.properties.level !== 0) {
+                continue;
+            }
+            const tile = mesh.properties.tile;
+            let opacity = 1;
+            if (tile && fadeMap[tile.id] !== undefined) {
+                opacity = fadeMap[tile.id];
+            }
+            if (opacity >= 1) {
+                if (!fullGroup) {
+                    fullGroup = { opacity: 1, meshes: [] };
+                    groups.push(fullGroup);
+                }
+                fullGroup.meshes.push(mesh);
+            } else {
+                hasFading = true;
+                const key = Math.max(1, Math.round(opacity * 16));
+                let group = groupMap[key];
+                if (!group) {
+                    group = { opacity: key / 16, meshes: [] };
+                    groupMap[key] = group;
+                    groups.push(group);
+                }
+                group.meshes.push(mesh);
+            }
+        }
+        if (!hasFading) {
+            return null;
+        }
+        groups.sort((a, b) => (a.opacity === 1 ? -1 : b.opacity === 1 ? 1 : a.opacity - b.opacity));
+        return groups;
+    }
+
+    callCurrentTileShader(uniforms, context, meshesOverride) {
         if (this.shader) {
             //1. render current tile level's meshes
             this.shader.filter = context && context.sceneFilter ? [this.level0Filter, context.sceneFilter] : this.level0Filter;
         }
-        this.callRenderer(this.shader, uniforms, context);
+        this.callRenderer(this.shader, uniforms, context, meshesOverride);
     }
 
     callBackgroundTileShader(uniforms, context) {
@@ -656,22 +720,27 @@ class Painter {
         this.callRenderer(this.shader, uniforms, context);
     }
 
-    callRenderer(shader, uniforms, context) {
+    callRenderer(shader, uniforms, context, meshesOverride) {
         const meshes = this.scene.getMeshes();
-        const renderMeshes = this._getBloomRenderMeshes(meshes, context);
+        // 淡入分组渲染：临时将 scene 切换为分组子集绘制，结束后恢复完整集合
+        const sourceMeshes = (meshesOverride && meshesOverride !== meshes) ? meshesOverride : meshes;
+        const renderMeshes = this._getBloomRenderMeshes(sourceMeshes, context);
         this._setLayerUniforms(uniforms);
-        // tile fading：背景瓦片的 GL 不透明度降低
-        // _bgOpacityFactor 由 callShader 在渲染背景瓦片前设置
+        // tile fading：背景瓦片/淡入瓦片的 GL 不透明度降低
+        // _bgOpacityFactor 由 callShader 在渲染对应分组前设置
         if (this._bgOpacityFactor !== undefined && this._bgOpacityFactor < 1) {
             uniforms.layerOpacity *= this._bgOpacityFactor;
         }
         uniforms.painterContext = context;
-        if (renderMeshes !== meshes) {
+        if (renderMeshes !== sourceMeshes) {
             this.scene.setMeshes(renderMeshes);
             this._drawCount += this.renderer.render(shader, uniforms, this.scene, this.getRenderFBO(context));
-            this.scene.setMeshes(meshes);
+            this.scene.setMeshes(sourceMeshes);
         } else {
             this._drawCount += this.renderer.render(shader, uniforms, this.scene, this.getRenderFBO(context));
+        }
+        if (sourceMeshes !== meshes) {
+            this.scene.setMeshes(meshes);
         }
     }
 

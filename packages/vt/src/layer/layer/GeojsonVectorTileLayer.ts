@@ -268,12 +268,14 @@ class GeoJSONVectorTileLayer extends VectorTileLayer {
         if (!this.features) {
             return;
         }
-        this.features = JSON.parse(JSON.stringify(this.features));
-        if (!this.features) {
-            return;
-        }
+        // 不再对内联 GeoJSON 做整份 JSON.parse(JSON.stringify(...)) 深拷贝。
+        // 180MB 级 / 50 万要素的数据，深拷贝会带来数秒的主线程阻塞与双倍内存峰值
+        // （stringify 还会产生同等大小的巨型临时字符串）。
+        // 这里直接在原始数据上做"增量式"标注：仅对缺失 id 的要素补充数字 id、
+        // 对缺失 properties 的要素补充空对象，不覆盖/删除任何用户已有字段；
+        // 原始数据随后通过 postMessage 的 structured clone 传给 Worker，Worker 侧持有独立副本，
+        // 主线程与 Worker 之间不存在共享引用问题。
         let uid = 0;
-        // this._idMaps = {};
         this._idMaps.clear();
         const feaIdProp = this.options.featureIdProperty;
         const data = this.features;

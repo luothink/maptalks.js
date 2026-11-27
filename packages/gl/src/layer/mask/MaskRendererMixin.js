@@ -139,6 +139,11 @@ export default function (Base) {
 
         _clearMask() {
             this._deleteMaskUniforms();
+            // clear the cached defines too: meshes that keep HAS_MASK_EXTENT
+            // after the mask textures are disposed would sample stale data.
+            if (this['_maskDefines']) {
+                delete this['_maskDefines']['HAS_MASK_EXTENT'];
+            }
             if (this._extentPass) {
                 this._extentPass.dispose();
                 delete this._extentPass;

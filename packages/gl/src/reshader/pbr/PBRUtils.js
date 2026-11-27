@@ -10,6 +10,10 @@ export function loginIBLResOnCanvas(canvas, regl, map) {
                 return onUpdatelights.call(this, canvas, regl, ...args);
             };
             map.on('updatelights', listener);
+            // keep the listener reference so logout can remove exactly this one
+            // (previously _clearListeners('updatelights') wiped every listener
+            // registered by other components, breaking their IBL updates)
+            canvas.dfgLUT.mtkListener = { target: map, listener };
         }
     }
     canvas.dfgLUT.mtkRefCount++;
@@ -39,14 +43,20 @@ export function getIBLResOnCanvas(canvas) {
     };
 }
 
+// the second `map` argument is kept for API compatibility (existing callers
+// such as GroundPainter pass it); listener unregistration is done via the
+// exact listener tracked on the canvas resources (mtkListener)
+// eslint-disable-next-line no-unused-vars -- `map` kept for API compatibility
 export function logoutIBLResOnCanvas(canvas, map) {
     let del = false;
     if (canvas.dfgLUT) {
         canvas.dfgLUT.mtkRefCount--;
         if (canvas.dfgLUT.mtkRefCount <= 0) {
             del = true;
-            if (map) {
-                map._clearListeners('updatelights');
+            // only remove the exact listener registered in loginIBLResOnCanvas
+            const tracked = canvas.dfgLUT.mtkListener;
+            if (tracked && tracked.target) {
+                tracked.target.off('updatelights', tracked.listener);
             }
             canvas.dfgLUT.destroy();
             delete canvas.dfgLUT;

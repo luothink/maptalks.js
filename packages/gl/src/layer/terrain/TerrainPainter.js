@@ -26,6 +26,16 @@ class TerrainPainter {
             height: 2,
             data: pixels
         });
+        // 透明的 2x2 空纹理，专用于 skin 兜底：白色空纹理被采样时会渲染成
+        // 一块纯白矩形（无内容的地形瓦片绝不输出白块）。
+        // A transparent 2x2 texture dedicated to the skin fallback: sampling a
+        // solid-white placeholder paints a white rectangle over the terrain.
+        const transparentPixels = new Uint8Array(16);
+        this._emptySkinTexture = this.device.texture({
+            width: 2,
+            height: 2,
+            data: transparentPixels
+        });
         this._resLoader = new reshader.ResourceLoader(this._emptyTileTexture);
         // 【性能】本帧被绘制到的 mesh 集合（复用，避免每帧分配）。
         // 用于把 _leafScene 从"每帧 clear + 全量重加"改为"保留式"：只有在本帧
@@ -65,7 +75,7 @@ class TerrainPainter {
         this.shader.shaderDefines = defines;
         // 【性能】不再每帧 clear() 整个 scene：改为开始记录本帧可见 mesh，
         // 未在本帧被标记的 mesh 会在 endFrame 前被剔除（保留式场景）。
-        // 参考 mapbox-gl / maplibre-gl 的 retain/update 机制：场景成员不变时不
+        // retain/update 机制：场景成员不变时不
         // 重复重建数组、不重排序。原实现每帧 clear + 全量 addMesh 会让
         // Scene 每帧 dirty，持续分配 opaque/transparent 数组并重排。
         // Retained scene: begin a new frame by clearing only the "seen" set.
@@ -127,8 +137,10 @@ class TerrainPainter {
             }
         }
         if (!mesh.uniforms.skin) {
-            const emptyTexture = this.getEmptyTexture();
-            mesh.setUniform('skin', emptyTexture);
+            // skin 兜底必须是透明而非白色：白色会把该地形瓦片渲染成一块纯白矩形。
+            // The skin fallback must be transparent, not white; a white
+            // placeholder renders the whole terrain tile as a solid white rectangle.
+            mesh.setUniform('skin', this.getEmptySkinTexture());
         }
         if (!mesh.uniforms.flatMask) {
             const emptyTexture = this.getEmptyTexture();
@@ -208,14 +220,31 @@ class TerrainPainter {
         }
     }
 
-    addTerrainImage(tileInfo, tileImage) {
+    addTerrainImage(tileInfo, tileImage, opacity) {
         const mesh = tileImage.terrainMesh;
         if (mesh && mesh.geometry && tileImage.skin) {
+            // 地形瓦片的 skin FBO 刚创建且尚未合成任何
+            // 蒙皮内容时不允许上屏，否则蒙皮加载期间会采样到空白/白色 FBO，
+            // 输出一块覆盖影像的纯白矩形。
+            // never rasterize a terrain tile whose skin
+            // FBO was freshly created and has no composited imagery yet.
+            const skinCount = this.layer.getSkinCount();
+            if (skinCount > 0 && tileImage.skinHasContent === false) {
+                return;
+            }
+            const polygonOpacity = isNil(opacity) ? 1 : opacity;
+            if (polygonOpacity <= 0) {
+                return;
+            }
             mesh.setUniform('skin', tileImage.skin.color[0]);
-            const mask = tileImage.mask.color[0];
+            // A missing mask (tile recycled / mask texture destroyed) must not
+            // skip the whole terrain tile -- that leaves a white hole in the
+            // map. The white 2x2 placeholder is a valid "no height mask" value
+            // for terrain.vert (length == 2.0 -> altitude stays unchanged).
+            const mask = tileImage.mask ? tileImage.mask.color[0] : this.getEmptyTexture();
             mesh.setUniform('flatMask', mask);
             mesh.setUniform('maskResolution', [mask.width, mask.height]);
-            mesh.setUniform('polygonOpacity', 1.0);
+            mesh.setUniform('polygonOpacity', polygonOpacity);
             // const { skirtOffset, skirtCount } = mesh.properties;
             // mesh.geometry.setDrawOffset(skirtOffset);
             // mesh.geometry.setDrawCount(skirtCount);
@@ -256,6 +285,10 @@ class TerrainPainter {
         if (this._emptyTileTexture) {
             this._emptyTileTexture.destroy();
             delete this._emptyTileTexture;
+        }
+        if (this._emptySkinTexture) {
+            this._emptySkinTexture.destroy();
+            delete this._emptySkinTexture;
         }
         if (this._emptyTerrainGeometry) {
             this._emptyTerrainGeometry.dispose();
@@ -391,6 +424,10 @@ class TerrainPainter {
 
     getEmptyTexture() {
         return this._emptyTileTexture;
+    }
+
+    getEmptySkinTexture() {
+        return this._emptySkinTexture;
     }
 
     hasIBL() {

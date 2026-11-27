@@ -42,6 +42,56 @@ fn readFXAATexture(uv: vec2f) -> vec4f {
   return fetchSourceTexel(uv);
 }
 
+const FXAA_REDUCE_MIN: f32 = 1.0 / 128.0;
+const FXAA_REDUCE_MUL: f32 = 1.0 / 8.0;
+const FXAA_SPAN_MAX: f32 = 8.0;
+const FXAA_EDGE_MIN: f32 = 0.0312;
+const FXAA_EDGE_MAX: f32 = 0.125;
+
+// WebGL 侧 fxaa.frag 中 applyFXAA 的 WGSL 等价实现。
+// 颜色为预乘 alpha，最终保留中心 alpha 并钳制 rgb，避免半透明区域出现亮边。
+// 用 select 代替分支，保证 textureSample 始终位于 uniform control flow 中。
+fn applyFXAA(uv: vec2f) -> vec4f {
+    let invVP = vec2f(1.0) / uniforms.resolution;
+    let texColor = fetchSourceTexel(uv);
+    let rgbNW = fetchSourceTexel(uv + vec2f(-1.0, -1.0) * invVP).rgb;
+    let rgbNE = fetchSourceTexel(uv + vec2f(1.0, -1.0) * invVP).rgb;
+    let rgbSW = fetchSourceTexel(uv + vec2f(-1.0, 1.0) * invVP).rgb;
+    let rgbSE = fetchSourceTexel(uv + vec2f(1.0, 1.0) * invVP).rgb;
+
+    let luma = vec3f(0.299, 0.587, 0.114);
+    let lumaNW = dot(rgbNW, luma);
+    let lumaNE = dot(rgbNE, luma);
+    let lumaSW = dot(rgbSW, luma);
+    let lumaSE = dot(rgbSE, luma);
+    let lumaM = dot(texColor.rgb, luma);
+    let lumaMin = min(lumaM, min(min(lumaNW, lumaNE), min(lumaSW, lumaSE)));
+    let lumaMax = max(lumaM, max(max(lumaNW, lumaNE), max(lumaSW, lumaSE)));
+
+    var dir = vec2f(
+        -((lumaNW + lumaNE) - (lumaSW + lumaSE)),
+        (lumaNW + lumaSW) - (lumaNE + lumaSE)
+    );
+    let dirReduce = max((lumaNW + lumaNE + lumaSW + lumaSE) * (0.25 * FXAA_REDUCE_MUL), FXAA_REDUCE_MIN);
+    let rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);
+    dir = clamp(dir * rcpDirMin, vec2f(-FXAA_SPAN_MAX), vec2f(FXAA_SPAN_MAX)) * invVP;
+
+    let rgbA = 0.5 * (
+        fetchSourceTexel(uv + dir * (1.0 / 3.0 - 0.5)) +
+        fetchSourceTexel(uv + dir * (2.0 / 3.0 - 0.5)));
+    let rgbB = rgbA * 0.5 + 0.25 * (
+        fetchSourceTexel(uv + dir * -0.5) +
+        fetchSourceTexel(uv + dir * 0.5));
+    let lumaB = dot(rgbB.rgb, luma);
+
+    let chosen = select(rgbB, rgbA, lumaB < lumaMin || lumaB > lumaMax);
+    let isEdge = lumaMax - lumaMin >= max(FXAA_EDGE_MIN, lumaMax * FXAA_EDGE_MAX);
+    var result = select(texColor, chosen, isEdge && texColor.a > 0.001);
+    result.a = texColor.a;
+    result.rgb = min(result.rgb, vec3f(result.a));
+    return result;
+}
+
 fn sharpColorFactor(color: vec3f, sharp: f32) -> vec3f {
     let off = uniforms.pixelRatio / uniforms.resolution;
     var count: f32 = 0.0;
@@ -128,8 +178,7 @@ fn main(vertexOutput: VertexOutput) -> @location(0) vec4f {
     var color: vec4f;
 
     if (uniforms.enableFXAA == 1.0) {
-        // FXAA implementation would go here
-        color = readFXAATexture(vertexOutput.vTexCoord);
+        color = applyFXAA(vertexOutput.vTexCoord);
     } else {
         color = readFXAATexture(vertexOutput.vTexCoord);
     }

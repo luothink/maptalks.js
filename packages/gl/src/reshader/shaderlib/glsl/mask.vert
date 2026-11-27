@@ -67,8 +67,13 @@
         float w = mask_extent.z - mask_extent.x;
         float h = mask_extent.y - mask_extent.w;
         vec2 uvInExtent = vec2((vWorldPosition.x - mask_extent.x) / abs(w), 1.0 - (vWorldPosition.y - mask_extent.w) / h);
-        vec4 extentColor = texture2D(mask_colorExtent, uvInExtent);
-        vec3 maskOptionColor = texture2D(mask_modeExtent, uvInExtent).rgb;
+        // Out-of-extent vertices must not sample the mask textures (wrap modes
+        // can return stale non-zero mask data and distort/clip terrain).
+        bool inExtent = uvInExtent.x >= 0.0 && uvInExtent.x <= 1.0 &&
+                        uvInExtent.y >= 0.0 && uvInExtent.y <= 1.0;
+        vec2 maskUV = clamp(uvInExtent, 0.0, 1.0);
+        vec4 extentColor = inExtent ? texture2D(mask_colorExtent, maskUV) : vec4(0.0);
+        vec3 maskOptionColor = inExtent ? texture2D(mask_modeExtent, maskUV).rgb : vec3(0.0);
         float maskMode = maskOptionColor.r;
         float flatHeight = maskOptionColor.g / mask_heightRatio + mask_heightOffset;
         float height = getFlatHeight(maskMode, flatHeight, vWorldPosition.z);

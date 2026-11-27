@@ -253,6 +253,17 @@ class WeatherPainter {
             this._snowPainter.dispose();
             delete this._snowPainter;
         }
+        if (this._fogPass) {
+            this._fogPass.dispose();
+            delete this._fogPass;
+        }
+        if (this._rainRipplesPass) {
+            this._rainRipplesPass.dispose();
+            delete this._rainRipplesPass;
+        }
+        if (this.EMPTY_TEXTURE) {
+            this.EMPTY_TEXTURE.destroy();
+        }
     }
 }
 

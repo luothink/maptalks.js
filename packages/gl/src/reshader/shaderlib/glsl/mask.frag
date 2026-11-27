@@ -42,6 +42,18 @@
     }
 
     vec4 setMask(vec4 glFragColor) {
+        // vUVInExtent is computed without clamping in mask.vert. Fragments
+        // outside the mask extent must not sample the mask textures: when the
+        // extent is tiny (e.g. a far-away dummy ClipInsideMask) a wrapped
+        // sample can be non-zero and discard unrelated terrain, exposing the
+        // white map background as solid white patches.
+        // Positive in-range test: NaN comparisons are always false, so this also
+        // rejects NaN uv produced by a zero-sized mask_extent after the mask is
+        // removed (the historical "whole terrain turns white" removeMask bug).
+        if (!(vUVInExtent.x >= 0.0 && vUVInExtent.x <= 1.0 &&
+              vUVInExtent.y >= 0.0 && vUVInExtent.y <= 1.0)) {
+            return glFragColor;
+        }
         vec4 extentColor = texture2D(mask_colorExtent, vUVInExtent);
         // mask可能重叠
         vec4 modeColor = texture2D(mask_modeExtent, vUVInExtent);

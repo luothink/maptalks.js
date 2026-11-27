@@ -233,9 +233,19 @@ class TerrainLitPainter extends TerrainPainter {
         return texture;
     }
 
-    addTerrainImage(tileInfo, tileImage) {
+    addTerrainImage(tileInfo, tileImage, opacity) {
         const mesh = tileImage.terrainMesh;
         if (mesh) {
+            // 与 TerrainPainter 保持一致：skin FBO 刚创建且无合成内容时不上屏，
+            // 避免蒙皮加载期间采样空白 FBO 输出纯白矩形。
+            const skinCount = this.layer.getSkinCount();
+            if (skinCount > 0 && tileImage.skinHasContent === false) {
+                return;
+            }
+            const polygonOpacity = isNil(opacity) ? 1 : opacity;
+            if (polygonOpacity <= 0) {
+                return;
+            }
             if (this._material && mesh.properties.matVer !== this._matVer) {
                 for (const p in this._material) {
                     mesh.material.set(p, this._material[p]);
@@ -250,7 +260,7 @@ class TerrainLitPainter extends TerrainPainter {
                 mesh.setUniform('flatMask', mask);
                 mesh.setUniform('maskResolution', [mask.width, mask.height]);
             }
-            mesh.setUniform('polygonOpacity', 1.0);
+            mesh.setUniform('polygonOpacity', polygonOpacity);
             // const { skirtOffset, skirtCount } = mesh.properties;
             // mesh.geometry.setDrawOffset(skirtOffset);
             // mesh.geometry.setDrawCount(skirtCount);
