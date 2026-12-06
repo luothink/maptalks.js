@@ -741,16 +741,6 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
                     this._frameTiles = currentTiles;
                     this._frameTiles.timestamp = timestamp;
                     if (currentTiles.loadingCount) {
-                        // eslint-disable-next-line no-undef
-                        if (typeof window !== 'undefined' && window.__pfLog !== 'done') {
-                            (window.__pfLog = window.__pfLog || []).push({
-                                t: Math.round(performance.now()),
-                                zoom: this._tileZoom,
-                                q: Object.keys(currentTiles.tileQueue || {}).length,
-                                cnt: currentTiles.loadingCount
-                            });
-                            if (window.__pfLog.length >= 12) window.__pfLog.push('done'), window.__pfLog = window.__pfLog.filter(x => x === 'done' ? true : true) && window.__pfLog;
-                        }
                         this.loadTileQueue(currentTiles.tileQueue);
                     }
                 }
