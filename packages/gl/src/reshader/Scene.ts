@@ -125,7 +125,11 @@ class Scene {
         // 【性能】单 mesh 免分配快路径（与 addMesh 对称）。
         // Symmetric allocation-free fast path for a single mesh (mirrors addMesh).
         if (!Array.isArray(mesh)) {
-            if (mesh.properties && set.has(mesh)) {
+            // 【§23】不再要求 mesh.properties：已 dispose 的 mesh（properties 为 null）
+            // 同样要从场景中移除，否则会残留到下一次 dirty 重建并被排序/绘制。
+            // Don't require mesh.properties here: a disposed mesh (properties
+            // nulled) must still be removable from the scene.
+            if (set.has(mesh)) {
                 set.delete(mesh);
                 this._rebuildMeshesAfterRemove(set);
             }
@@ -154,9 +158,11 @@ class Scene {
         const srcMeshes = this.meshes;
         for (let i = 0; i < srcMeshes.length; i++) {
             const mesh = srcMeshes[i];
-            // 以 Set 为真值源重建 meshes，同时再次校验 properties 以过滤残留的脏引用。
-            // Rebuild .meshes using the Set as source of truth; re-check .properties to drop any stale references.
-            if (mesh && mesh.properties && set.has(mesh)) {
+            // 【§23】以 Set 为真值源重建，properties 为 null（已 dispose）的 mesh
+            // 一并剔除；不再以 properties 作为保留条件。
+            // Rebuild .meshes using the Set as source of truth; disposed meshes
+            // (properties nulled) are dropped as well.
+            if (mesh && set.has(mesh)) {
                 filterMeshes.push(mesh);
             }
         }
@@ -202,10 +208,21 @@ class Scene {
             const opaques = this.sortedMeshes.opaques = [];
             transparents = this.sortedMeshes.transparents = [];
             for (let i = 0, l = meshes.length; i < l; i++) {
-                if (meshes[i].transparent) {
-                    transparents.push(meshes[i]);
+                const mesh = meshes[i];
+                // 【§23】已 dispose 的 mesh（geometry 已释放、properties 已置 null）
+                // 可能仍留在 meshes 中（deleteTile 等外部路径先 dispose 后才由
+                // 场景下一帧剔除）。把它带进 opaques/transparents 会让
+                // _sortOpaquesByCommand / draw 访问 undefined geometry，
+                // 每帧抛 TypeError 打断整帧渲染（真机实测切底图后异常风暴）。
+                // A disposed mesh may still sit in meshes until a later rebuild;
+                // it must never reach the sorted lists.
+                if (!mesh || (mesh.isValid && !mesh.isValid())) {
+                    continue;
+                }
+                if (mesh.transparent) {
+                    transparents.push(mesh);
                 } else {
-                    opaques.push(meshes[i]);
+                    opaques.push(mesh);
                 }
             }
             this._lastSortCamPos = undefined;

@@ -14,6 +14,14 @@ import { MAG_FILTER, MIN_FILTER } from './common/WebGLConstants';
 export default class Texture2D extends Texture {
     _version = 0;
 
+    /**
+     * 【§22 crossfade 纹理守护】内容代号：每次 setConfig 替换内容时递增。
+     * 纹理池复用（getTexture 弹出 + setConfig 新内容）会使 _gen 跳变，
+     * crossfade 子级 mesh 据此检测到所引用的父级纹理已被池回收复用，
+     * 立即解除引用，避免采样到被替换后的错误内容。
+     */
+    _gen = 0;
+
     get version() {
         return this._version;
     }
@@ -61,6 +69,8 @@ export default class Texture2D extends Texture {
         config.width = config.width || data.width;
         config.height = config.height || data.height;
         this.config = config;
+        // 【§22 crossfade 纹理守护】内容被替换（池复用）时递增代号
+        this._gen++;
         this.dirty = !!this._texture;
     }
 

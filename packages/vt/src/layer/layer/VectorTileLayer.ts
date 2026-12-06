@@ -26,6 +26,7 @@ import {
 
 import Ajax from "../../worker/util/Ajax";
 import VectorTileLayerRenderer from "../renderer/VectorTileLayerRenderer";
+import { convertMapboxLayers, convertMapboxStyle, isMapboxLayerArray, isMapboxStyleJSON } from "./MapboxStyleConverter";
 import { isFunctionDefinition } from "@maptalks/function-type";
 import { LayerIdentifyOptionsType } from "maptalks";
 import { PositionArray, TileLayerOptionsType } from "maptalks";
@@ -225,6 +226,11 @@ class VectorTileLayer extends maptalks.TileLayer {
 
     constructor(id: string, options: VectorTileLayerOptionsType) {
         super(id, options);
+        // 【B1】worker 内无法读取运行时 GlobalConfig，把列式 compactStore 开关
+        // 快照进图层选项，随 addLayer 参数下发（0 开销的布尔位）。
+        const GlobalConfig = (maptalks as any).GlobalConfig;
+        (this.options as any).columnarCompactStore = GlobalConfig ? GlobalConfig.columnarCompactStore !== false : true;
+        (this.options as any).binaryGeometryTransfer = GlobalConfig ? GlobalConfig.binaryGeometryTransfer !== false : true;
         // if (options.spatialReference === undefined) {
         //     throw new Error(`options.spatialReference must be set for VectorTileLayer(${id}), possible values: null(using map's), preset-vt-3857, or a customized one.`);
         // }
@@ -471,6 +477,15 @@ class VectorTileLayer extends maptalks.TileLayer {
             isWebGPU,
             isWebGL1:
                 renderer.gl && renderer.gl instanceof WebGLRenderingContext,
+            // 【§22 修复】workerTileCacheMaxMB 下发断链：Dispatcher.addLayer 按
+            // 该选项覆盖 worker 字节缓存预算，但 getWorkerOptions 从未带上它，
+            // 选项永远以 DEFAULT_TILE_CACHE_MAX_BYTES 生效。0 = 关闭字节预算。
+            workerTileCacheMaxMB: (options as any).workerTileCacheMaxMB,
+            // 【§22 B3】worker 内读不到主线程运行时 GlobalConfig，列式 properties
+            // 编码开关随 addLayer 参数下发（默认 true；false 回退普通对象克隆）。
+            columnarFeatureProps: (maptalks.GlobalConfig as any).columnarFeatureProps !== false,
+            // 【§23】features:true 壳列式化开关（默认 true；false 回退壳数组克隆）。
+            columnarFeatureShells: (maptalks.GlobalConfig as any).columnarFeatureShells !== false,
         };
     }
 
@@ -597,9 +612,27 @@ class VectorTileLayer extends maptalks.TileLayer {
         this.ready = true;
         style = style || [];
         if (Array.isArray(style)) {
-            style = { style };
+            if (isMapboxLayerArray(style)) {
+                // 直接传入 Mapbox style JSON 的 layers 数组（urlTemplate/sdfURL 由外部拆解传入）
+                style = this._convertMapboxLayersWrapped(style);
+            } else {
+                style = { style };
+            }
         } else if (style.renderPlugin) {
             style = { style: [style] };
+        } else if (isMapboxStyleJSON(style)) {
+            // 直接传入 Mapbox style JSON（{ version, glyphs, sources, layers }）
+            style = this._convertMapboxStyleJSON(style);
+        } else if (style && Array.isArray(style.layers) && isMapboxLayerArray(style.layers)) {
+            // 传入 { layers: [...] }——对应 Mapbox style JSON 的 layers，对象数组包裹形式
+            style = this._convertMapboxLayersWrapped(style.layers);
+        } else if (style && style.style && isMapboxStyleJSON(style.style)) {
+            // setStyle(url) 拉取到的 JSON 若是 Mapbox style，会被包裹为 { $root, style: <mapbox style> }
+            style = this._convertMapboxStyleJSON(style.style, style["$root"]);
+        } else if (style && Array.isArray(style.style) && isMapboxLayerArray(style.style)) {
+            // 传入 { style: [...] } 且内层数组是 Mapbox layers（maptalks 原生条目带
+            // renderPlugin/symbol，isMapboxLayerArray 整组排除，不会误转换）
+            style = this._convertMapboxLayersWrapped(style.style);
         }
 
         style = copyJSON(style);
@@ -634,6 +667,40 @@ class VectorTileLayer extends maptalks.TileLayer {
         } else {
             setStyleToRenderer();
         }
+    }
+
+    //@internal
+    _convertMapboxLayersWrapped(layers: any) {
+        const converted = convertMapboxLayers(layers);
+        const style: any = { style: converted.style };
+        if (converted.background) {
+            style.background = converted.background;
+        }
+        return style;
+    }
+
+    //@internal
+    _convertMapboxStyleJSON(mapboxStyle: any, $root?: string) {
+        const converted = convertMapboxStyle(mapboxStyle);
+        const options = this.options as any;
+        // Mapbox glyphs 服务地址 → options.sdfURL：
+        // GlyphRequestor 按 {fontstack}/{range} 协议请求 pbf 字体，与 mapbox glyphs 服务协议一致；
+        // 未配置时文字回退 TinySDF 本地字体渲染
+        if (converted.glyphs && !options.sdfURL) {
+            options.sdfURL = converted.glyphs;
+        }
+        // 唯一 vector source 的 tiles → options.urlTemplate（图层未显式配置时才接管）
+        if (converted.urlTemplate && !options.urlTemplate) {
+            options.urlTemplate = converted.urlTemplate;
+        }
+        const style: any = { style: converted.style };
+        if (converted.background) {
+            style.background = converted.background;
+        }
+        if ($root !== undefined) {
+            style["$root"] = $root;
+        }
+        return style;
     }
 
     //@internal

@@ -87,6 +87,29 @@ export default class TerrainWorkerConnection extends maptalks.worker.Actor {
         });
     }
 
+    // P2-2: 父级回退路径的 martini 三角化下沉到 worker。
+    // heights 为 Float32Array（主线程 heights.data.slice() 的副本），其 buffer 以
+    // transferable 零拷贝发送；worker 返回 { mesh }，mesh 各 buffer transfer 回传。
+    triangulateFromHeights(params, cb) {
+        const data = {
+            actorId: this.actorId,
+            command: 'triangulateFromHeights',
+            params: {
+                heights: params.heights,
+                terrainWidth: params.terrainWidth,
+                error: params.error,
+                hasSkirts: params.hasSkirts
+            }
+        };
+        this.send(data, [params.heights.buffer], (err, data) => {
+            if (err) {
+                cb(err);
+                return;
+            }
+            cb(err, data);
+        });
+    }
+
     removeLayer(layerId, options, cb) {
         const data = {
             mapId: this.mapId,

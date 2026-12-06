@@ -8,7 +8,9 @@ import { default as PointLayer, PointLayerRenderer } from './vector/PointLayer';
 import LineStringLayer from './vector/LineStringLayer';
 import PolygonLayer from './vector/PolygonLayer';
 import ExtrudePolygonLayer from './vector/ExtrudePolygonLayer';
+import { convertMapboxLayers, convertMapboxStyle, isMapboxLayerArray, isMapboxStyleJSON } from './layer/MapboxStyleConverter';
 export { VectorTileLayer, MapboxVectorTileLayer, GeoJSONVectorTileLayer, VectorTileLayerRenderer,
-    Vector3DLayer, PointLayer, PointLayerRenderer, LineStringLayer, PolygonLayer, ExtrudePolygonLayer };
+    Vector3DLayer, PointLayer, PointLayerRenderer, LineStringLayer, PolygonLayer, ExtrudePolygonLayer,
+    convertMapboxLayers, convertMapboxStyle, isMapboxLayerArray, isMapboxStyleJSON };
 
 maptalks.DrawToolLayer.setLayerClass(PointLayer, LineStringLayer, PolygonLayer);

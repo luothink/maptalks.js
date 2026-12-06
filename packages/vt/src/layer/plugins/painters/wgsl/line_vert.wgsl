@@ -110,6 +110,7 @@ struct VertexOutput {
     @location($o) vNormal: vec2f,
     @location($o) vWidth: vec2f,
     @location($o) vGammaScale: f32,
+    @location($o) vDiluteScale: f32,
 #ifndef ENABLE_TILE_STENCIL
     @location($o) vPosition: vec2f,
 #endif
@@ -239,6 +240,28 @@ fn main(input: VertexInput) -> VertexOutput {
     var localVertex = vec4f(position + vec3f(dist, 0.0) * uniforms.tileRatio / resScale, 1.0);
     output.position = uniforms.projViewModelMatrix * uniforms.positionMatrix * localVertex;
 
+    // line.vertex.glsl 的亚像素稀释（sub-pixel dilute）：
+    // 透视倾斜后，远处线段的挤出量投影到屏幕上的宽度会跌破亚像素，光栅化成断续的虚线。
+    // 此处测量挤出量的实际屏幕像素宽度，小于最小可见宽度时放大挤出量（只缩放xy增量，
+    // 不动z/w，避免高pitch下四边形撕裂），并通过 vDiluteScale 在片元侧等比降低透明度，
+    // 让远线平滑淡出而不是断裂。
+    var diluteScale = 1.0;
+    if (shaderUniforms.isRenderingTerrain == 0.0 && output.position.w > 0.0 && vertex.w > 0.0) {
+        let ndcDelta = output.position.xy / output.position.w - vertex.xy / vertex.w;
+        let extrudePx = abs(ndcDelta * shaderUniforms.canvasSize * 0.5);
+        let maxExtrudePx = max(extrudePx.x, extrudePx.y);
+        let minPixel = 1.05;
+        if (myLineWidth >= 1.0 && maxExtrudePx > 0.0001 && maxExtrudePx < minPixel) {
+            // 已远离视口的线不再放大挤出量（避免拉伸出屏幕外的巨大三角形），由透明度淡出
+            let isOut = max(abs(output.position.x), abs(output.position.y)) / output.position.w;
+            diluteScale = mix(maxExtrudePx / minPixel, 1.0, smoothstep(2.5, 4.5, isOut));
+            let projectedExtrude = output.position - vertex;
+            output.position = vec4f(vertex.xy + projectedExtrude.xy / diluteScale, output.position.zw);
+            dist /= diluteScale;
+            localVertex = vec4f(position + vec3f(dist, 0.0) * uniforms.tileRatio / resScale, 1.0);
+        }
+    }
+
     // #284 解决倾斜大时的锯齿问题
     // if (shaderUniforms.isRenderingTerrain == 0.0) {
     //     let limit = min(AA_CLIP_LIMIT / shaderUniforms.canvasSize.x, AA_CLIP_LIMIT / shaderUniforms.canvasSize.y);
@@ -279,6 +302,7 @@ fn main(input: VertexInput) -> VertexOutput {
     } else {
         output.vGammaScale = projDistance / shaderUniforms.cameraToCenterDistance;
     }
+    output.vDiluteScale = diluteScale;
     #ifndef ENABLE_TILE_STENCIL
         output.vPosition = position.xy;
         #ifdef USE_LINE_OFFSET

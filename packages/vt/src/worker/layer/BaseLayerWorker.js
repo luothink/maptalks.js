@@ -14,6 +14,20 @@ import Browser from "../util/Browser";
 import { getVectorPacker } from "../../packer/inject";
 import { encodeJSON } from "maptalks/dist/core/util/encode";
 import StringPool from "../../common/StringPool";
+import {
+    createColumnarCompactStore,
+    getColumnarTransferBuffers,
+    encodeFeatureShells,
+    getFeatureShellTransferBuffers
+} from "../../common/ColumnarCompactStore";
+import {
+    encodeFeatureGeometries,
+    getGeometryTransferBuffers
+} from "../../common/BinaryGeometryStore";
+import {
+    encodeFeatureProperties,
+    getPropsTransferBuffers
+} from "../../common/ColumnarFeatureProps";
 
 const {
     VectorPack,
@@ -285,6 +299,15 @@ export default class BaseLayerWorker {
                 const newFeatures = {};
                 for (const index in features) {
                     const feature = features[index];
+                    // 【§23 修复】id 缺失的要素全部写入 newFeatures[undefined]，
+                    // 相互覆盖只剩最后一个；且 pick/identify 经
+                    // featuresFullJSON[undefined] 会命中这条错误条目拿到别的
+                    // 要素的几何（真机探针：gw 图层 idRate=0、featuresTypeArray
+                    // 仅 406 字节）。featuresFullJSON 本就无法按 id 检索无 id
+                    // 要素，跳过即可。
+                    if (feature.id === undefined || feature.id === null) {
+                        continue;
+                    }
                     newFeatures[feature.id] = feature;
                 }
                 uint8Array = encodeJSON(newFeatures);
@@ -297,7 +320,22 @@ export default class BaseLayerWorker {
 
             let compactStore = null;
             if (!hydratable && (onlyId || isDefault)) {
-                compactStore = this._createCompactStore(features);
+                // 【B1】features:true 模式的 store 回传主线程后不驻留 worker，
+                // 用列式 typed array + transfer（结构化克隆零拷贝）；
+                // features:'id' 模式的 store 驻留 _propertyStores，transfer 会
+                // detach buffer，保持行式 _createCompactStore。
+                if (isDefault && this.options.columnarCompactStore !== false) {
+                    compactStore = createColumnarCompactStore(features, this._getInternFn());
+                    if (compactStore) {
+                        data.buffers = data.buffers || [];
+                        const transferBuffers = getColumnarTransferBuffers(compactStore);
+                        for (let i = 0; i < transferBuffers.length; i++) {
+                            data.buffers.push(transferBuffers[i]);
+                        }
+                    }
+                } else {
+                    compactStore = this._createCompactStore(features);
+                }
                 if (isDefault) {
                     // Transfer compactStore to main thread for synchronous property access
                     data.data.compactStore = compactStore;
@@ -314,18 +352,22 @@ export default class BaseLayerWorker {
                 }
             }
 
-            if (onlyId || uint8Array || (hydratable && isDefault)) {
+            if (onlyId || uint8Array || isDefault) {
                 let missingIdCount = 0;
                 for (const index in features) {
                     const featureData = features[index];
-                    if (uint8Array) {
-                        //删除geometry,已经包含在featuresTypeArray
+                    if (uint8Array || isDefault) {
+                        //删除geometry,已经包含在featuresTypeArray。
+                        //【§23】同时删除 _geometry 缓存：isDefault 路径 encodeJSON
+                        // 求值 geometry getter 后会留下 _geometry 数据属性（MVT 点
+                        // 对象数组），旧实现只删 geometry，_geometry 被结构化克隆
+                        // 整份复制到主线程（真机探针：12 瓦片 148,610 壳全部带
+                        // _geometry，占 receive 分配采样 34.6MB 的主体）。主线程
+                        // 渲染消费的是 worker 打包后的 typed array，无任何
+                        // _geometry 读取点，删除不影响 identify（其几何经
+                        // featuresFullJSON / lazy getter 重建）。
                         delete featureData.geometry;
-                    } else if (hydratable && isDefault) {
-                        // 可水合图层没有 featuresTypeArray 承载几何，直接删除几何对象，
-                        // 避免结构化克隆把整份 MVT 几何以 JS 对象形式复制到主线程；
-                        // 主线程按 id 水合时使用原始 GeoJSON 的真实几何。
-                        delete featureData.geometry;
+                        delete featureData._geometry;
                     }
                     if (onlyId) {
                         if (featureData.id === undefined || featureData.id === null) {
@@ -341,8 +383,73 @@ export default class BaseLayerWorker {
                     console.warn(`[VectorTileLayer] ${missingIdCount}/${Object.keys(features).length} features have no id. Set 'featureIdProperty' option to extract id from properties, otherwise identifyAsync/pick cannot work in features:'id' mode.`);
                 }
             }
+
+            // 【§20.4】features:false 模式：allFeas 是 extend({}, feature) 的副本，
+            // geometry getter 已被求值成 enumerable 数据属性（含 _geometry 缓存），
+            // 结构化克隆会把每瓦片数万个点对象整份复制到主线程。这里把副本上的
+            // 几何编码为 typed array 走 transfer，删除副本属性（副本不被慢组插件
+            // 引用，安全），主线程在 _onReceiveMVTData 挂惰性 getter 按需重建。
+            // 仅 URL-MVT 且无 full-feature-JSON 编码的路径启用；hydratable GeoJSON
+            // 图层按 id 水合，不需要也不走此路径。
+            if (!hydratable && !onlyId && !isDefault && !uint8Array &&
+                this.options.binaryGeometryTransfer !== false) {
+                const geometryStore = encodeFeatureGeometries(features);
+                if (geometryStore) {
+                    data.data.geometryStore = geometryStore;
+                    data.buffers = data.buffers || [];
+                    const geometryBuffers = getGeometryTransferBuffers(geometryStore);
+                    for (let i = 0; i < geometryBuffers.length; i++) {
+                        data.buffers.push(geometryBuffers[i]);
+                    }
+                }
+            }
+
+            // 【§22 B3】features 副本上的 properties 对象图是结构化克隆回传大头
+            // （真机量化：10 瓦片 245,953 属性键）。列式编码 + transfer 零拷贝，
+            // 删除副本属性；主线程 _onReceiveMVTData 挂惰性 getter 按需重建。
+            // FEAT_KEEP（accessor/JSON 失败）的要素属性原样保留随克隆回传。
+            if (!hydratable && !onlyId && !isDefault && !uint8Array &&
+                this.options.columnarFeatureProps !== false) {
+                const propsStore = encodeFeatureProperties(features);
+                if (propsStore) {
+                    data.data.propsStore = propsStore;
+                    data.buffers = data.buffers || [];
+                    const propsBuffers = getPropsTransferBuffers(propsStore);
+                    for (let i = 0; i < propsBuffers.length; i++) {
+                        data.buffers.push(propsBuffers[i]);
+                    }
+                }
+            }
+            // 【§23】features:true（isDefault）壳列式化：删除 _geometry 后
+            // 回传载荷只剩 n 个 {type, layer, __fea_idx[, id]} 小壳对象，
+            // 真机采样仍占 t.receive 12.5MB（12 瓦片 147,506 壳）。校验所有
+            // 壳形态后编码成 typed array transfer，删除 features 数组不再克隆；
+            // 主线程 createLazyFeatureShells 按需重建。保守跳过（未知字段/
+            // 稀疏/非标准形态）与回退开关都回到旧克隆路径。
+            if (!hydratable && !onlyId && isDefault && !pointOnly &&
+                this.options.columnarFeatureShells !== false) {
+                const shellStore = encodeFeatureShells(features, (KEY_IDX + '').trim());
+                if (shellStore) {
+                    data.data.featureShellStore = shellStore;
+                    delete data.data.features;
+                    data.buffers = data.buffers || [];
+                    const shellBuffers = getFeatureShellTransferBuffers(shellStore);
+                    for (let i = 0; i < shellBuffers.length; i++) {
+                        data.buffers.push(shellBuffers[i]);
+                    }
+                }
+            }
         }
         cb(null, data.data, data.buffers);
+    }
+
+    _getInternFn() {
+        // Ensure string pool exists (created by _createTileData, but guard here)
+        if (!_workerStringPool) {
+            _workerStringPool = new StringPool();
+        }
+        const pool = _workerStringPool;
+        return s => pool.intern(s);
     }
 
     /**
@@ -362,11 +469,7 @@ export default class BaseLayerWorker {
      * @returns {Object} Compact column-oriented store
      */
     _createCompactStore(features) {
-        // Ensure string pool exists (created by _createTileData, but guard here)
-        if (!_workerStringPool) {
-            _workerStringPool = new StringPool();
-        }
-        const pool = _workerStringPool;
+        const pool = this._getInternFn();
 
         // Pass 1: Collect all unique property key names to build the column schema
         const keysSet = new Set();
@@ -388,7 +491,7 @@ export default class BaseLayerWorker {
         // Schema: type=idx0, layer=idx1, property values start at idx2
         // Intern property key names for cross-tile dedup
         for (let i = 0; i < propKeys.length; i++) {
-            propKeys[i] = pool.intern(propKeys[i]);
+            propKeys[i] = pool(propKeys[i]);
         }
         const store = { __s: { k: propKeys, m: keyMap } };
         const totalCols = 2 + propKeys.length;
@@ -398,12 +501,12 @@ export default class BaseLayerWorker {
             const f = features[index];
             if (!f || !f.properties) continue;
             const arr = new Array(totalCols);
-            arr[0] = pool.intern(f.type || '');
-            arr[1] = pool.intern(f.layer || '');
+            arr[0] = pool(f.type || '');
+            arr[1] = pool(f.layer || '');
             const props = f.properties;
             for (let k = 0; k < propKeys.length; k++) {
                 const val = props[propKeys[k]];
-                arr[2 + k] = (typeof val === 'string') ? pool.intern(val) : (val !== undefined ? val : null);
+                arr[2 + k] = (typeof val === 'string') ? pool(val) : (val !== undefined ? val : null);
             }
             store[f.id] = arr;
         }
@@ -1008,8 +1111,12 @@ export default class BaseLayerWorker {
 
     // 构建回传用的 features（allFeas）：清理临时字段、fn-type 属性裁剪、字符串驻留。
     // 仅在带 features 的回传阶段（未拆分或拆分第一阶段）调用。
+    // 【§19-B5】回传形态从数字键普通对象改为 Array：稠密时主线程可直接引用
+    // （省去 Object.values 的 O(N) 复制），稀疏时保留空洞、主线程 Object.values
+    // 的压缩语义不变；同时让主线程的 features.length 计数（内存记账）与惰性
+    // 容器的 length 访问天然可用。for-in / delete 等消费点对 Array 行为一致。
     _buildAllFeas(layers, features, options, hasFnTypeProps, fnTypeProps, feaTags) {
-        const allFeas = {};
+        const allFeas = [];
         const schema = layers;
         if (!options.features && !options.schema && !hasFnTypeProps) {
             return allFeas;

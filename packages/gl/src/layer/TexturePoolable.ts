@@ -37,9 +37,27 @@ const TexturePoolable = function <T extends maptalks.MixinConstructor>(Base: T) 
             // 可通过 GlobalConfig.texturePoolSize 配置。
             const MAX_POOL = (maptalks as any).GlobalConfig?.texturePoolSize ?? 128;
             if (this._textures.length >= MAX_POOL) {
-                const stale = this._textures.shift();
-                if (stale && stale.dispose) {
-                    stale.dispose();
+                // 【§22 crossfade 纹理守护】溢出淘汰时跳过仍被子级 mesh crossfade
+                // 引用（_fadeRefCount > 0）的纹理：父级瓦片在淡入中途被淘汰后其
+                // 纹理回池，若此时被销毁，子级 mesh 会带着已销毁纹理继续渲染
+                // （"reading 'data'" / "setting 'min'" 连锁崩溃）。按插入序找到
+                // 最旧的无引用纹理淘汰；全部被引用则暂时超限不销毁（引用随淡入
+                // 结束很快释放，下次 saveTexture 再回收，池上限退化为软上限）。
+                // crossFadeTextureGuard = false 回退 FIFO 无守护行为（A/B 用）。
+                const guard = (maptalks as any).GlobalConfig?.crossFadeTextureGuard !== false;
+                let staleIndex = -1;
+                for (let i = 0; i < this._textures.length; i++) {
+                    const t = this._textures[i];
+                    if (!guard || !(t as any)._fadeRefCount) {
+                        staleIndex = i;
+                        break;
+                    }
+                }
+                if (staleIndex >= 0) {
+                    const stale = this._textures.splice(staleIndex, 1)[0];
+                    if (stale && stale.dispose) {
+                        stale.dispose();
+                    }
                 }
             }
             this._textures.push(texture);

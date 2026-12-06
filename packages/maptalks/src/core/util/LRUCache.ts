@@ -37,15 +37,123 @@ class LRUCache {
     // Map insertion order doubles as the LRU order: first key = LRU, last key = MRU.
     data: Map<any, any>;
     private _currentSize: number;
+    // 【§21.3 守恒记账】每个 key 在 add 时登记的估算字节数。
+    // _estimateSize 读取的是条目的动态属性（如 tile.image._memSize 会被
+    // 稳态记账刷新、image.width 可能被清空），若在驱逐/移除时重新估算，
+    // 加账与扣账不对称，_currentSize 会漂移成"幽灵账"：真机实测 VT 层
+    // 账目 295MB 而缓存实际为空（正向漂移），gltf 层账目为负（反向漂移）。
+    // 幽灵账超限后每次 add 都触发 shrink 并立即驱逐刚加入的条目 →
+    // 缓存永远为空 → terrain skin 调度每帧 miss → worker 无限重载解析 →
+    // 堆以 ~20MB/s 无限暴涨（页面 OOM）。登记制保证加/扣严格对称。
+    //@internal
+    _sizes: Map<any, number>;
+    // P1: pin 支持 —— zoom-out 父级金字塔保护。
+    // _pinCheck(data) 为 true 的条目被视为"应保留"，驱逐时从 LRU 端跳过它们，
+    // 直到 pinned 数量达到 pinLimit。用于 tileCache 保护缩小瞬间需要的
+    // 低 zoom 父级瓦片（否则 zoom-in 洪峰会把它们挤出缓存，
+    // 缩小时父级要重新走网络 → 瞬间缺块）。
+    //@internal
+    _pinCheck: Function;
+    //@internal
+    _pinLimit: number;
+    //@internal
+    _pinned: Set<any>;
+    // 【§29 驱逐最小年龄】条目 key → 插入时间戳（performance.now()）。
+    // 仅当 GlobalConfig.tileCacheEvictMinAge 开启时，条数驱逐
+    // （add→shrink→_evictOldest）会跳过"年龄 < tileCacheEvictMinAgeMs"
+    // 的条目，避免高 zoom 稳态下"同帧插入 → 同帧末被挤出 → 下帧重载"的
+    // 缓存churn（真机 z17 pitch55 曾造成 190 次/秒网络重载 + 解码洪峰）。
+    // 内存预算驱逐不读此表（OOM 防护优先级最高）。
+    //@internal
+    _insertedAt: Map<any, number>;
+    // 最小年龄毫秒数（0 = 关闭）。由消费方按 GlobalConfig 设置。
+    //@internal
+    _minAgeMs: number;
 
     constructor(max: number, onRemove?: Function) {
         const nullOnRemove = () => {};
         this.max = max;
         this.onRemove = onRemove || nullOnRemove;
+        // 【§29】minAge 保护默认关闭（0），由 TileLayerRendererable 按
+        // GlobalConfig.tileCacheEvictMinAge / tileCacheEvictMinAgeMs 开启。
+        this._minAgeMs = 0;
+        this._insertedAt = new Map();
         this.reset();
         // Default memory limit: 128MB, can be tuned per-layer
         // 默认内存上限：128MB，可按图层调整
         this.maxMemory = 128 * 1024 * 1024;
+    }
+
+    /**
+     * Register a pin predicate and its cap. Pinned entries are skipped by
+     * eviction (from the LRU end) until the pinned count reaches the cap.
+     * Passing a falsy check disables pinning.
+     *
+     * 注册 pin 谓词与上限。被 pin 的条目在驱逐时从 LRU 端跳过，
+     * 直到 pinned 数量达到上限。传入假值即关闭 pin。
+     */
+    setPinCheck(check: Function, limit: number) {
+        this._pinCheck = check || null;
+        this._pinLimit = Math.max(0, limit || 0);
+        if (!this._pinCheck || !this._pinLimit) {
+            if (this._pinned && this._pinned.size) {
+                this._pinned.clear();
+            }
+        }
+        return this;
+    }
+
+    /**
+     * §29 Set the minimum-age guard for COUNT-based eviction (see class docs /
+     * GlobalConfig.tileCacheEvictMinAge). Memory-budget eviction ignores it.
+     * ageMs = 0 disables the guard (old behavior).
+     *
+     * §29 设置条数驱逐的最小年龄保护（见 GlobalConfig.tileCacheEvictMinAge）。
+     * 内存预算驱逐不受影响。ageMs = 0 关闭保护（旧行为）。
+     */
+    setEvictMinAge(ageMs: number) {
+        this._minAgeMs = Math.max(0, ageMs || 0);
+        if (!this._minAgeMs) {
+            if (this._insertedAt && this._insertedAt.size) {
+                this._insertedAt.clear();
+            }
+        }
+        return this;
+    }
+
+    //@internal
+    _unpin(key) {
+        if (this._pinned && this._pinned.size) {
+            this._pinned.delete(key);
+        }
+    }
+
+    //@internal
+    _isProtected(key, data): boolean {
+        if (!this._pinCheck || !this._pinLimit) {
+            return false;
+        }
+        if (this._pinned && this._pinned.has(key)) {
+            // Re-validate: the predicate depends on external state (e.g. the
+            // renderer's current tile zoom). If it no longer holds, unpin.
+            // 重新校验：谓词依赖外部状态（如 renderer 当前 tile zoom），
+            // 不再成立时解除 pin。
+            if (this._pinCheck(data)) {
+                return true;
+            }
+            this._pinned.delete(key);
+            return false;
+        }
+        if (this._pinCheck(data)) {
+            if (!this._pinned) {
+                this._pinned = new Set();
+            }
+            if (this._pinned.size < this._pinLimit) {
+                this._pinned.add(key);
+                return true;
+            }
+        }
+        return false;
     }
 
     reset() {
@@ -57,6 +165,14 @@ class LRUCache {
         }
         this.data = new Map();
         this._currentSize = 0;
+        this._sizes = new Map();
+        if (this._pinned && this._pinned.size) {
+            this._pinned.clear();
+        }
+        // 【§29】年龄表同步清空，避免跨 reset 的陈旧时间戳
+        if (this._insertedAt && this._insertedAt.size) {
+            this._insertedAt.clear();
+        }
         return this;
     }
 
@@ -112,16 +228,32 @@ class LRUCache {
         if (!data) {
             return this;
         }
+        // 【§21.3 自愈】缓存为空而账目非零 = 幽灵账（历史漂移残留），
+        // 直接复位，避免"每次 add 都 shrink 且逐无可逐"的死锁。
+        if (this.data.size === 0 && this._currentSize !== 0) {
+            this._currentSize = 0;
+        }
         const estimatedSize = this._estimateSize(data);
 
         if (this.has(key)) {
             // Remove old entry (will be re-inserted as MRU)
             // 移除旧条目（随后会作为 MRU 重新插入）
-            this._currentSize -= this._dataSize(key);
+            // 【§21.3】扣登记值（而非重算），保证加/扣对称
+            this._currentSize -= this._sizes.get(key) || 0;
+            this._sizes.delete(key);
             this.data.delete(key);
+            // 【§29】触达（delete+set）不重置年龄：条目首次插入时间保持不变，
+            // 使 minAge 保护按"首次进入缓存"计算，触达热瓦片不会被反复续期。
+        } else if (this._minAgeMs > 0) {
+            // 【§29】新插入条目登记时间戳（仅 minAge 开启时维护该表）
+            if (!this._insertedAt) {
+                this._insertedAt = new Map();
+            }
+            this._insertedAt.set(key, Date.now());
         }
 
         this.data.set(key, data);
+        this._sizes.set(key, estimatedSize);
         this._currentSize += estimatedSize;
 
         // Eager eviction when we're over count or memory limits
@@ -148,9 +280,23 @@ class LRUCache {
         return this;
     }
 
+    //@internal
+    // 【§21.3】移除条目时扣"add 时登记"的估算值并删除登记，保证守恒
+    _release(key: any): number {
+        const size = this._sizes.get(key);
+        if (size !== undefined) {
+            this._currentSize -= size;
+            this._sizes.delete(key);
+        }
+        // 【§29】同步清理年龄表
+        if (this._insertedAt && this._insertedAt.size) {
+            this._insertedAt.delete(key);
+        }
+        return size || 0;
+    }
+
     private _dataSize(key: any): number {
-        const data = this.data.get(key);
-        return data ? this._estimateSize(data) : 0;
+        return this._sizes.get(key) || 0;
     }
 
     keys() {
@@ -165,14 +311,98 @@ class LRUCache {
      * 驱逐最久未使用的条目（Map 插入顺序中的第一个键）。
      * 删除为 O(1)，替代此前在并行 usage-order 数组上 indexOf()+splice() 的开销。
      */
-    private _evictOldest(): boolean {
+    private _evictOldest(ignoreMinAge = false): boolean {
+        // 【§29】minAge 保护阈值：条数驱逐跳过"太年轻"的条目。
+        // ignoreMinAge=true 时跳过该保护（内存预算路径 / 全员太年轻时的回退）。
+        const minAge = (!ignoreMinAge && this._minAgeMs > 0) ? this._minAgeMs : 0;
+        const tooYoung = minAge > 0 && this._insertedAt && this._insertedAt.size
+            ? (key) => {
+                const t = this._insertedAt.get(key);
+                return t !== undefined && (Date.now() - t) < minAge;
+            }
+            : null;
+        // P1: skip pinned entries from the LRU end (up to the pin cap);
+        // fall back to evicting the oldest pinned entry if everything is pinned.
+        // P1：从 LRU 端跳过被 pin 的条目（受 pin 上限约束）；
+        // 若全部条目都被 pin，则回退驱逐最旧的条目，避免死锁。
+        if (this._pinCheck && this._pinLimit) {
+            let fallbackKey;
+            let fallbackData;
+            // 【§29】minAge 保护下的"最老可逐"候选：全员年轻/被 pin 时启用，
+            // 保证 shrink 仍能进展（容量不足时退回旧行为，避免死锁）。
+            let minAgeFallbackKey;
+            let minAgeFallbackData;
+            for (const key of this.data.keys()) {
+                const data = this.data.get(key);
+                if (this._isProtected(key, data)) {
+                    if (fallbackKey === undefined) {
+                        fallbackKey = key;
+                        fallbackData = data;
+                    }
+                    continue;
+                }
+                if (tooYoung && tooYoung(key)) {
+                    if (minAgeFallbackKey === undefined) {
+                        minAgeFallbackKey = key;
+                        minAgeFallbackData = data;
+                    }
+                    continue;
+                }
+                this._currentSize -= this._release(key);
+                this.data.delete(key);
+                this._unpin(key);
+                this.onRemove(data);
+                return true;
+            }
+            if (minAgeFallbackKey !== undefined) {
+                this._currentSize -= this._release(minAgeFallbackKey);
+                this.data.delete(minAgeFallbackKey);
+                this._unpin(minAgeFallbackKey);
+                this.onRemove(minAgeFallbackData);
+                return true;
+            }
+            if (fallbackKey !== undefined) {
+                this._currentSize -= this._release(fallbackKey);
+                this.data.delete(fallbackKey);
+                this._unpin(fallbackKey);
+                this.onRemove(fallbackData);
+                return true;
+            }
+            return false;
+        }
+        if (tooYoung) {
+            let minAgeFallbackKey;
+            let minAgeFallbackData;
+            for (const key of this.data.keys()) {
+                const data = this.data.get(key);
+                if (!tooYoung(key)) {
+                    this._currentSize -= this._release(key);
+                    this.data.delete(key);
+                    this._unpin(key);
+                    this.onRemove(data);
+                    return true;
+                }
+                if (minAgeFallbackKey === undefined) {
+                    minAgeFallbackKey = key;
+                    minAgeFallbackData = data;
+                }
+            }
+            if (minAgeFallbackKey !== undefined) {
+                this._currentSize -= this._release(minAgeFallbackKey);
+                this.data.delete(minAgeFallbackKey);
+                this._unpin(minAgeFallbackKey);
+                this.onRemove(minAgeFallbackData);
+                return true;
+            }
+            return false;
+        }
         const iterator = this.data.keys().next();
         if (iterator.done) {
             return false;
         }
         const key = iterator.value;
         const data = this.data.get(key);
-        this._currentSize -= this._estimateSize(data);
+        this._currentSize -= this._release(key);
         this.data.delete(key);
         this.onRemove(data);
         return true;
@@ -216,10 +446,14 @@ class LRUCache {
         }
         let evicted = 0;
 
+        // 【§29】内存是否超预算：超预算时两条循环都无视 minAge（OOM 防护优先）。
+        const memOver = this._currentSize > this.maxMemory;
+
         // Evict from the front (least recently used) until within count limits
         // 从头部（最久未使用）开始驱逐，直至回到条目数限额内
+        // 【§29】条数驱逐受 minAge 保护（内存未超时），避免同帧插入→同帧挤出
         while (this.data.size > this.max && evicted < maxEvictions) {
-            if (!this._evictOldest()) {
+            if (!this._evictOldest(!memOver)) {
                 break;
             }
             evicted++;
@@ -236,12 +470,21 @@ class LRUCache {
         // 与 add() 中的 110% 触发配合，这 20% 的迟滞带防止缓存在
         // "满"与"接近满"之间震荡——高 zoom 下这种震荡会导致
         // 视口内的瓦片每帧都被驱逐。
+        // 【§29】内存预算驱逐 ignoreMinAge=true：年龄保护不让位于 OOM。
         while (this._currentSize > Math.floor(this.maxMemory * 0.90) &&
                evicted < maxEvictions) {
-            if (!this._evictOldest()) {
+            if (!this._evictOldest(true)) {
                 break;
             }
             evicted++;
+        }
+
+        // 【§21.3 自愈】缓存已空而账目仍非零：账目必然是历史漂移残留的
+        // 幽灵账，直接复位。否则每个后续 add 都会因账目超限触发 shrink，
+        // 且 shrink 逐无可逐（缓存为空）、刚 add 的唯一条目又被立即驱逐，
+        // 形成缓存恒空 + worker 无限重载的死循环。
+        if (this.data.size === 0 && this._currentSize !== 0) {
+            this._currentSize = 0;
         }
 
         return this;
@@ -256,8 +499,9 @@ class LRUCache {
             return null;
         }
         const data = this.data.get(key);
-        this._currentSize -= this._estimateSize(data);
+        this._currentSize -= this._release(key);
         this.data.delete(key);
+        this._unpin(key);
         return data;
     }
 
@@ -311,8 +555,9 @@ class LRUCache {
             return this;
         }
         const data = this.data.get(key);
-        this._currentSize -= this._estimateSize(data);
+        this._currentSize -= this._release(key);
         this.data.delete(key);
+        this._unpin(key);
         this.onRemove(data);
         return this;
     }

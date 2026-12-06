@@ -6,9 +6,16 @@ import { allowsVerticalWritingMode } from './util/script_detection';
 import { isOut, isNil, wrap, getFeaAltitudeAndHeight } from './util/util';
 import mergeLineFeatures from './util/merge_line_features';
 import { isFunctionDefinition } from '@maptalks/function-type';
-import { normalizeColor } from '../style/Util';
+import { normalizeColor, hasOwn } from '../style/Util';
 
 export const TEXT_MAX_ANGLE = 80;
+
+// 【markerRotation 失效诊断】fn-type 旋转符号（markerRotation/textRotation）引用的
+// 属性在瓦片要素中全部缺失时，rotation 恒等于 default(0)，图标/文字"没有旋转"。
+// 这种失效完全静默（MVT 数据侧最常见：后端未下发 rotAng 等角度属性），这里按
+// worker + pluginType + 符号 + 属性名去重，只在首次全缺失时告警一次，避免刷屏。
+const FNTYPE_MISSING_PROP_WARNED = new Set();
+const FNTYPE_ROTATION_SYMBOLS = ['markerRotation', 'textRotation'];
 
 const DEFAULT_SPACING = 250;
 const DEFAULT_UNIFORMS = {
@@ -395,7 +402,55 @@ export default class PointPack extends VectorPack {
         }
         pack.lineVertex = new Int16Array(this.lineVertex);
         pack.buffers.push(pack.lineVertex.buffer);
+        this._warnMissingFnTypeRotationProps();
         return pack;
+    }
+
+    // 【markerRotation 失效诊断】统计 fn-type 旋转符号引用的属性在要素中的缺失情况。
+    // 仅在 markerRotationFn/textRotationFn 存在（即符号为 fn-type）时调用，常量符号不统计。
+    _statFnTypeRotationProp(symbolName, symbolDef, properties) {
+        if (!this._fnTypeRotationStats) {
+            this._fnTypeRotationStats = {};
+        }
+        let stat = this._fnTypeRotationStats[symbolName];
+        if (!stat) {
+            const def = symbolDef[symbolName];
+            stat = this._fnTypeRotationStats[symbolName] = {
+                property: def && def.property,
+                total: 0,
+                missing: 0
+            };
+        }
+        if (!stat.property) {
+            return;
+        }
+        stat.total++;
+        if (!hasOwn(properties, stat.property)) {
+            stat.missing++;
+        }
+    }
+
+    _warnMissingFnTypeRotationProps() {
+        const stats = this._fnTypeRotationStats;
+        if (!stats) {
+            return;
+        }
+        for (const symbolName of FNTYPE_ROTATION_SYMBOLS) {
+            const stat = stats[symbolName];
+            if (!stat || stat.total <= 0 || stat.missing !== stat.total) {
+                continue;
+            }
+            const key = this.options.pluginType + ':' + symbolName + ':' + stat.property;
+            if (FNTYPE_MISSING_PROP_WARNED.has(key)) {
+                continue;
+            }
+            FNTYPE_MISSING_PROP_WARNED.add(key);
+            console.warn(
+                `[VectorTileLayer] fn-type 符号 ${symbolName} 依赖的属性 "${stat.property}" ` +
+                `在本瓦片全部 ${stat.total} 个点符号中均不存在，${symbolName} 将回退为 default(0)，图标/文字不会旋转。` +
+                `请检查 MVT 数据是否下发该属性（属性名大小写敏感），或修改 symbol 的 property 配置。`
+            );
+        }
     }
 
     placeVector(point, scale) {
@@ -505,6 +560,7 @@ export default class PointPack extends VectorPack {
                 textRotateAlign = +(textRotationAlignmentFn(null, properties) === 'map');
             }
             if (textRotationFn) {
+                this._statFnTypeRotationProp('textRotation', symbol, properties);
                 textRotation = wrap(textRotationFn(null, properties), 0, 360) * Math.PI / 180;
             }
         }
@@ -537,6 +593,7 @@ export default class PointPack extends VectorPack {
                 markerRotateAlign = +(markerRotationAlignmentFn(null, properties) === 'map');
             }
             if (markerRotationFn) {
+                this._statFnTypeRotationProp('markerRotation', symbol, properties);
                 markerRotation = wrap(markerRotationFn(null, properties), 0, 360) * Math.PI / 180;
             }
         }

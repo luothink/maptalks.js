@@ -369,6 +369,14 @@ export default class Mesh {
 
     //eslint-disable-next-line
     getCommandKey(device: any): string {
+        // 【§23】已 dispose 的 mesh（_geometry 已删除）不得参与排序合批：
+        // 返回固定兜底键，避免 this.geometry.getCommandKey 抛
+        // "reading 'getCommandKey' of undefined" 每帧打断渲染。
+        // A disposed mesh must not participate in command batching; return a
+        // stable fallback key instead of throwing on the missing geometry.
+        if (!this._geometry) {
+            return 'mesh-disposed';
+        }
         if (!this._commandKey || (this._material && this._materialKeys !== this._material.getUniformKeys())) {
             //TODO geometry的data变动也可能会改变commandKey，但鉴于geometry一般不会发生变化，暂时不管
             let dKey = this.geometry.getCommandKey(device) + '_' + this._getDefinesKey();

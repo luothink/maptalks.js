@@ -229,6 +229,13 @@ export function wrapVTFeatureGeometryInfo(layerOptionsFeatures, tileCacheImage, 
             if (isObj) {
                 featureId = featureId.id;
             }
+            // 【§23 修复】无 id 要素不能查表：featuresFullJSON 按 id 索引，
+            // featureId 为 undefined 时 JS 对象键会命中 'undefined' 条目
+            // （worker 端旧代码把所有无 id 要素相互覆盖写在该键下），把
+            // 别的要素的几何错误回挂到当前 pick/identify 结果上。
+            if (featureId === undefined || featureId === null) {
+                continue;
+            }
             const featureJSON = featuresFullJSON[featureId];
             if (featureJSON && isObj) {
                 // feature.properties = featureJSON.properties;

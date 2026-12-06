@@ -10,20 +10,24 @@ function getDefaultWorkerCount() {
     if (typeof window === "undefined") {
         return 0;
     }
-    // 默认使用 2 个 Worker（基于原有评估，权衡并行吞吐与内存峰值）：
-    // 1. 所有 Worker 同构（identical），无角色分工，多 Worker 仅提供并行吞吐；
-    // 2. Tile 加载瓶颈通常在网络/主线程渲染，Worker 端 CPU 解码很少成为瓶颈；
-    // 3. 多 Worker 会放大瞬时内存峰值（每份解码数据 + 消息队列堆积），
-    //    对缩放/平移时的流畅性弊大于利。
-    // 之所以仍默认保留 2 个 Worker：
-    // 1. 矢量瓦片从"简化显示（低 zoom 父级瓦片放大）"切换到"精确显示（目标 zoom 瓦片）"的
-    //    过渡时间，主要受 Worker 端串行解码排队的影响。单 Worker 下所有瓦片按到达顺序排队解码，
-    //    一次缩放/平移产生的数十个瓦片只能逐个处理，过渡时间随队列长度线性增长；
-    // 2. 双 Worker 下，loadTile 通过 (x + y) % workerCount 哈希分发，相邻瓦片天然分布到不同
-    //    Worker 并行解码，可将过渡期的解码排队时间近似减半（受限网络下载与主线程渲染）；
-    // 3. 代价是瞬时内存峰值上升（每份解码中间数据 + 结果回传队列），低内存环境可通过
-    //    MAPTALKS_WORKER_COUNT=1 覆盖，仍保持单 Worker 的省内存模式。
-    return DEFAULT_MAX_WORKER_COUNT;
+    // 回退开关 GlobalConfig.workerCountAutoScale（默认 true）：
+    // false 时回到历史固定 2 个 Worker 的策略（P1-1 之前的基线行为）。
+    if (GlobalConfig.workerCountAutoScale === false) {
+        return DEFAULT_MAX_WORKER_COUNT;
+    }
+    // 按 CPU 核数自动扩容：
+    // 1. 缩放/平移产生的数十个瓦片在 (x+y)%workerCount 哈希分发下，解码吞吐随
+    //    Worker 数近线性增长；固定 2 个是 VT 精确显示过渡时间的瓶颈之一。
+    // 2. 只取核数的一半（floor(hc/2)），为主线程渲染 + GPU 上传保留足够算力，
+    //    避免多 Worker 解码洪峰与渲染争抢 CPU；
+    // 3. clamp 到 [DEFAULT(2), 6]：低于 2 无并行收益，高于 6 时 postMessage/batch
+    //    调度开销与瞬时内存峰值（每份解码中间数据）增长超过吞吐收益；
+    // 4. hardwareConcurrency 不可用（0/undefined）时保守回退固定 2 个。
+    const hc = (typeof navigator !== "undefined" && navigator.hardwareConcurrency) || 0;
+    if (!hc) {
+        return DEFAULT_MAX_WORKER_COUNT;
+    }
+    return Math.max(DEFAULT_MAX_WORKER_COUNT, Math.min(6, Math.floor(hc / 2)));
 }
 
 class MessageBatch {

@@ -6,6 +6,10 @@ import DebugPainter from './utils/DebugPainter';
 import TileStencilRenderer from './stencil/TileStencilRenderer';
 import { extend, pushIn, getCentiMeterScale, isNil, isFunction, wrapVTFeatureGeometryInfo } from '../../common/Util';
 import { default as convertToPainterFeatures, oldPropsKey, clearStringPool } from './utils/convert_to_painter_features';
+import { createLazyPainterFeatures, mergeLazyFeatures } from './utils/lazy_painter_features';
+import { installLazyGeometries } from '../../common/BinaryGeometryStore';
+import { installLazyProperties, estimatePropsStoreBytes } from '../../common/ColumnarFeatureProps';
+import { createLazyFeatureShells, estimateFeatureShellStoreBytes } from '../../common/ColumnarCompactStore';
 import { isFunctionDefinition } from '@maptalks/function-type';
 import { meterToPoint } from '../plugins/Util';
 import { getVectorPacker } from '../../packer/inject';
@@ -92,16 +96,154 @@ function estimateTileDataMemory(tileData) {
         }
     }
     const features = tileData.features;
-    if (features) {
+    if (features && features.__shellCount !== undefined) {
+        // 【§23】壳列式容器：真实驻留是 featureShellStore 的 typed array +
+        // 按需构建/缓存的少量壳对象，不能再按 512B/要素估算（8 万壳会被
+        // 高估 40MB，触发 LRU 过早驱逐 / 重复加载）。
+        size += estimateFeatureShellStoreBytes(tileData.featureShellStore) + features.__shellCount * 16;
+    } else if (features) {
         // 每个 feature 对象（geometry 坐标数组 + properties）的粗略估算
-        size += features.length * 512;
+        // 惰性容器（解析下沉·阶段一）没有 length，用 styledCount（登记的包装数）；
+        // 【§19-B5】worker 回传的 allFeas 已是 Array（length 可用）；遗留的普通
+        // 对象形态用 countKeys 兜底，避免 count 为 undefined 时污染成 NaN。
+        const count = features.styledCount != null ? features.styledCount :
+            (features.length != null ? features.length : countKeys(features));
+        size += count * 512;
     }
     const dataArr = tileData.data;
     if (dataArr && dataArr.length) {
         for (let i = 0; i < dataArr.length; i++) {
             const d = dataArr[i];
             if (d && d.features) {
-                size += 256 * Object.keys(d.features).length; // painter feature wrapper
+                // 【解析下沉·阶段一收尾 A3】惰性模式下 d.features 是 Proxy 容器，
+                // Object.keys 会触发 ownKeys 陷阱，强制构建 O(N) keyMap（Map +
+                // Array.from 双重分配），把"解析阶段 O(slot) 登记"的目标整个
+                // 抵消掉。惰性容器自带 styledCount（登记的包装数，O(1) 读），
+                // 直接使用；普通对象（lazyPainterFeatures=false 回退路径）或
+                // 数组用 countKeys 免分配计数（稀疏数组的 for-in 与
+                // Object.keys 一样跳过空洞，语义等价）。
+                const feas = d.features;
+                const count = feas.styledCount != null ? feas.styledCount : countKeys(feas);
+                size += 256 * count; // painter feature wrapper
+            }
+        }
+    }
+    return size;
+}
+
+/**
+ * 【内存记账校准】估算一个矢量瓦片在"几何构建完成后的稳态"下于主线程的
+ * 真实驻留内存（字节）。
+ *
+ * 背景：estimateTileDataMemory 是解析时点的保守快照（每要素包装 512/768B），
+ * 但 geometry 化后解析产物会被释放：data slots 替换为 'geometry created'
+ * 占位符（_createOneTile L2624-2633）、合并 features 容器被清空
+ * （consumeTile）。稳态下瓦片真正持有的只有：
+ *  1. wire/packed 数据（tileData.byteLength，即 worker 传输来的打包缓冲）；
+ *  2. 瓦片自有 mesh（tileData.cache[k].meshes）的几何属性缓冲
+ *     （geometry.data / indices / _reglData 等 typed arrays）。
+ *     注意 cache[k].plugin._meshCache 与共享模板 geometry 跨瓦片共享
+ *     （真机实测 164 个 geometry 中 141 个跨瓦片共享），不能按瓦片重复计入。
+ * 真机实测稳态记账约为解析快照的 1/3 ~ 1/9，校准后同一 128MB LRU 内存
+ * 预算可容纳约 3 倍数量的瓦片，显著减少过早驱逐带来的重复请求/解码。
+ */
+function _typedArrayBytes(v) {
+    if (!v) {
+        return 0;
+    }
+    if (ArrayBuffer.isView(v)) {
+        return v.byteLength;
+    }
+    if (typeof v === 'object' && typeof v.byteLength === 'number') {
+        return v.byteLength;
+    }
+    return 0;
+}
+
+function _geometryBytes(geometry) {
+    let size = 0;
+    const data = geometry.data;
+    if (data) {
+        if (data.byteLength) {
+            size += data.byteLength;
+        } else if (typeof data === 'object') {
+            for (const k in data) {
+                size += _typedArrayBytes(data[k]);
+            }
+        }
+    }
+    const indices = geometry.indices || geometry.elements;
+    size += _typedArrayBytes(indices);
+    if (indices && indices.array) {
+        size += indices.array.byteLength;
+    }
+    size += _typedArrayBytes(geometry._reglData);
+    return size;
+}
+
+function estimateSteadyStateTileMemory(tileData) {
+    let size = 4096; // 对象/数组基础开销
+    // wire/packed 数据：worker 传输来的打包缓冲在主线程的驻留（保守按
+    // byteLength 全额计入，即使部分缓冲已转移到 worker 侧也只高估不低估）
+    size += tileData.byteLength || 0;
+    // 真机量化（§22 B4 前置审计）：withBuffers=0，稳态下 tileData.buffers 恒为
+    // 空/不存在——buffers 仅在 worker→主线程 transfer 的瞬间非空，transfer 完成
+    // 后主线程侧的 data.buffers 数组已不被消费路径保留。此循环保留作兜底，
+    // 属保守防御代码（不产生双重计数：geometryStore/propsStore 字节与其
+    // 来源 buffer 是同一内存，二者只会有一个出现在 tileData 上）。
+    const buffers = tileData.buffers;
+    if (buffers) {
+        for (let i = 0; i < buffers.length; i++) {
+            const b = buffers[i];
+            if (b && b.byteLength) {
+                size += b.byteLength;
+            }
+        }
+    }
+    // 【§20.4】二进制几何 store（4 个 typed array）随瓦片驻留主线程，
+    // 计入稳态预算避免低估（repeatWorld 多瓦片共享同一 store 时保守高估）。
+    const geometryStore = tileData.geometryStore;
+    if (geometryStore) {
+        const fields = ['featureRings', 'ringOffsets', 'ringSizes', 'coords'];
+        for (let i = 0; i < fields.length; i++) {
+            const arr = geometryStore[fields[i]];
+            if (arr && arr.byteLength) {
+                size += arr.byteLength;
+            }
+        }
+    }
+    // 【§22 B3/B4】列式 properties store 与 features 壳的稳态驻留。
+    // 旧记账只算 wire + mesh 几何，漏掉这两项导致瓦片内存被低估
+    //（features 壳 Array 每 shell 保守按 64B 估算，属性值主体在
+    // propsStore 的 typed array / 字符串表中，由 estimatePropsStoreBytes 计入）。
+    const propsStore = tileData.propsStore;
+    if (propsStore) {
+        size += estimatePropsStoreBytes(propsStore);
+    }
+    // 【§23】壳列式化：features 是惰性 Proxy（非 Array），按 store 的
+    // typed array + 字符串表记账；已消费的壳对象由 Array.isArray 分支按
+    // 64B/壳估算（旧克隆路径保持原语义）。
+    const shellStore = tileData.featureShellStore;
+    if (shellStore) {
+        size += estimateFeatureShellStoreBytes(shellStore);
+    }
+    const tileFeatures = tileData.features;
+    if (Array.isArray(tileFeatures)) {
+        size += tileFeatures.length * 64;
+    }
+    // 瓦片自有 mesh 的几何属性缓冲（不共享、随瓦片生死）
+    const cache = tileData.cache;
+    if (cache) {
+        for (const k in cache) {
+            const p = cache[k];
+            if (!p || !Array.isArray(p.meshes)) {
+                continue;
+            }
+            for (let i = 0; i < p.meshes.length; i++) {
+                const m = p.meshes[i];
+                if (m && m.geometry) {
+                    size += _geometryBytes(m.geometry);
+                }
             }
         }
     }
@@ -133,6 +275,14 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
         // _pendingPointData: url -> data，pointOnly 早于 partial 到达时的暂存
         this._partialTileData = {};
         this._pendingPointData = {};
+        // 【§27】URL-MVT 空瓦片（200 + 0 字节 / 0 要素）自愈：按 url 记录有限重试
+        // 次数，避免瞬时取消/竞态把瓦片永久缓存成 _empty 后再不请求（建筑白模
+        // 出现规则矩形空洞）。耗尽后保留占位，由更精细子瓦片补位。
+        this._emptyTileRetries = new Map();
+        // 【§27】空瓦片 z+1 子瓦片补位登记：parentId -> { nodes, ids, spawned, attempts, depth }
+        // 这些子瓦片不在当前瓦片网格中，需要 markTiles() 每帧重新标 current，
+        // 否则 retireTiles() 会把它们当成离屏请求 abort 掉。
+        this._emptyTileChildren = new Map();
         // 复用对象，避免 drawTile 每帧每个瓦片分配 renderContext
         this._tileRenderContext = {
             regl: null,
@@ -214,6 +364,18 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
     clear() {
         this.clearTileCaches();
         super.clear();
+    }
+
+    // 【§27】clear / forceReload / 切换数据源后，旧的占位重试与子瓦片登记必须一起失效，
+    // 否则 setTimeout 回调会按旧 tileInfo 重新发起一批已经不属于当前视图的请求。
+    clearTileCaches() {
+        if (this._emptyTileRetries) {
+            this._emptyTileRetries.clear();
+        }
+        if (this._emptyTileChildren) {
+            this._emptyTileChildren.clear();
+        }
+        return super.clearTileCaches();
     }
 
     setStyle(styles, onLoad) {
@@ -485,6 +647,12 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
 
     _incrWorkerCacheIndex() {
         this._workerCacheIndex++;
+        // 【§22 URL-MVT】forceReload 后主动通知各 worker 清理旧版本字节缓存
+        // 条目（此前只有 VectorTileLayerWorker 命中分支的惰性清理，旧条目会
+        // 一直占用字节预算直到被 LRU 挤出）。异步执行，不阻塞 forceReload。
+        if (this._workerConn && this._workerConn.expireTileCache) {
+            this._workerConn.expireTileCache(this._workerCacheIndex);
+        }
     }
 
     isDrawable() {
@@ -506,7 +674,8 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
                 }
             }
         }
-        super['_drawTiles'](tiles, parentTiles, childTiles, placeholders, context);
+        // 【§27】空瓦片占位用已加载的 z+1 子瓦片替换后再交给基类绘制
+        super['_drawTiles'](this._replaceNoDataTilesWithChildren(tiles), parentTiles, childTiles, placeholders, context);
         if (this._prevTilesInView) {
             if (!Object.keys(this._prevTilesInView).length) {
                 this._deletePrevPlugins();
@@ -866,6 +1035,24 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
             //返回的是上一个style的tileData
             return;
         }
+        // 【§23】features:true 壳列式化：worker 不再回传 features 数组，
+        // 主线程挂 Array-like 惰性容器（length/索引/for-in/KEY_IDX 等价），
+        // 壳对象只在真正被消费时按需构建。必须在解析入队前安装。
+        if (data && data.featureShellStore && !data.features) {
+            data.features = createLazyFeatureShells(data.featureShellStore);
+        }
+        // 【§20.4】二进制几何回传：给被编码的 feature 挂惰性 geometry getter，
+        // identify/pick 首次读取时按 MVT 点对象数组重建；渲染主流程零开销。
+        // 必须在 _parseMVTData / 入队之前完成（解析阶段会消费 features）。
+        if (data && data.geometryStore && data.features) {
+            installLazyGeometries(data.features, data.geometryStore);
+        }
+        // 【§22 B3】列式 properties 回传：给被编码的 feature 挂惰性 properties
+        // getter，identify/pick/colorSymbol/fn-type 首次读取时按列重建普通对象；
+        // 渲染主流程零开销。必须在 _parseMVTData / 入队之前完成。
+        if (data && data.propsStore && data.features) {
+            installLazyProperties(data.features, data.propsStore);
+        }
         this.setToRedraw();
         if (this._parseBudget <= 0) {
             // 本帧解析配额已用完：先把数据挂入待解析队列，由 _drainParseQueue 在后续帧
@@ -976,6 +1163,237 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
         }
     }
 
+    /**
+     * 【§27】URL-MVT 空瓦片（worker 无 data 回传 / 服务 200 + 0 字节）自愈。
+     * 旧实现直接 consumeTile({_empty:true}) 把瓦片永久写进 tileCache，而基类
+     * isTileComplete() 恒为 true：该瓦片既不会重新请求，也不会让已缓存的更精细
+     * 子瓦片补位，缩放/平移后表现为规则矩形区域建筑白模消失（layer.clear()
+     * 重载后立刻恢复）。这里：① 先写占位缓存阻止每帧重复请求；② 按 url 做 2 次
+     * 指数退避重新加载，处理瞬时取消/竞态；③ 重试窗口过后仍无数据时（服务端该
+     * 层级确实没有瓦片，实测 z13 恒 200+0 字节而 z14 全部有数据），主动构造并
+     * 加载 z+1 的 4 个子瓦片，由 _findChildTiles 放大补位。
+     */
+    _healEmptyTile(url, tileInfo) {
+        const tileId = tileInfo.id;
+        const retries = (this._emptyTileRetries.get(url) || 0) + 1;
+        this.consumeTile({ _empty: true, _emptyNoData: true }, tileInfo);
+        this._scheduleEmptyTileChildren(tileInfo);
+        if (retries > 2) {
+            this._emptyTileRetries.delete(url);
+            return;
+        }
+        this._emptyTileRetries.set(url, retries);
+        setTimeout(() => {
+            if (!this.layer || !this.getMap() || !this._emptyTileRetries.has(url)) {
+                return;
+            }
+            // 让瓦片重新成为「缺失」：清掉占位缓存与视野引用，重新走一次加载
+            this.tileCache.remove(tileId);
+            if (this.tilesInView && this.tilesInView[tileId]) {
+                delete this.tilesInView[tileId];
+            }
+            this.loadTileQueue([tileInfo]);
+            this.setToRedraw();
+        }, 400 * Math.pow(2, retries - 1));
+    }
+
+    _getEmptyTileChildFallbackMaxDepth() {
+        const value = maptalks.GlobalConfig.vtEmptyTileChildFallbackMaxDepth;
+        return typeof value === 'number' && value >= 1 ? Math.floor(value) : 2;
+    }
+
+    /**
+     * 为占位瓦片登记 4 个 z+1 子瓦片节点。不直接发请求：先等第一次重试（400ms）
+     * 的结果，重试成功会由 consumeTile 撤销登记，避免为瞬时竞态多发 4 个请求。
+     * 子瓦片节点经 TileLayer._createChildNode 构造，x/y/idx/idy/res/extent2d/url
+     * 与金字塔正常分裂出的节点完全一致（zoomOffset 只改 URL z、不改网格 x/y，
+     * 不能用来做这件事）。
+     */
+    _scheduleEmptyTileChildren(tileInfo) {
+        const cfg = maptalks.GlobalConfig;
+        if (cfg.vtEmptyTileHeal === false || cfg.vtEmptyTileChildFallback === false) {
+            return;
+        }
+        const layer = this.layer;
+        const tileId = tileInfo.id;
+        const depth = (tileInfo._emptyOverzoomDepth || 0) + 1;
+        if (depth > this._getEmptyTileChildFallbackMaxDepth() ||
+            this._emptyTileChildren.has(tileId) ||
+            !layer || !layer._createChildNode || !tileInfo.extent2d ||
+            !isFinite(tileInfo.res) || tileInfo.z + 1 > layer.getMaxZoom()) {
+            return;
+        }
+        // TileLayer.tileInfoCache 只在 _getPyramidTiles 里惰性创建，非金字塔模式下
+        // 直接调 _createChildNode 会因其末尾的 tileInfoCache.add 抛错；用临时占位
+        // 兜底并在结束后还原，避免污染后续金字塔流程自己创建的真实 LRUCache。
+        const tempCache = !layer.tileInfoCache;
+        if (tempCache) {
+            layer.tileInfoCache = { add() {}, get() { return null; } };
+        }
+        const nodes = [];
+        try {
+            for (let dy = 0; dy < 2; dy++) {
+                for (let dx = 0; dx < 2; dx++) {
+                    const child = layer._createChildNode(tileInfo, dx, dy);
+                    child._emptyOverzoomDepth = depth;
+                    nodes.push(child);
+                }
+            }
+        } catch (e) {
+            // 自定义 spatialReference / tileSystem 下分裂失败时安静回退到旧行为，
+            // 不能让一次空瓦片自愈打断整个 _parseMVTData 回调。
+            return;
+        } finally {
+            if (tempCache) {
+                delete layer.tileInfoCache;
+            }
+        }
+        if (nodes.length !== 4) {
+            return;
+        }
+        this._emptyTileChildren.set(tileId, {
+            nodes,
+            ids: nodes.map(n => n.id),
+            spawned: false,
+            attempts: 0
+        });
+        setTimeout(() => this._spawnEmptyTileChildren(tileId), 520);
+    }
+
+    _spawnEmptyTileChildren(tileId) {
+        const record = this._emptyTileChildren.get(tileId);
+        if (!record || record.spawned) {
+            return;
+        }
+        if (!this.layer || !this.getMap() || !this.tileCache || !this.tilesLoading) {
+            this._emptyTileChildren.delete(tileId);
+            return;
+        }
+        if (this._workersyncing) {
+            // 样式/worker 同步期间 loadTileQueue 整体被跳过，限次数延后重试
+            if (++record.attempts > 12) {
+                this._emptyTileChildren.delete(tileId);
+                return;
+            }
+            setTimeout(() => this._spawnEmptyTileChildren(tileId), 200);
+            return;
+        }
+        const pending = [];
+        for (let i = 0; i < record.nodes.length; i++) {
+            const node = record.nodes[i];
+            if (this._isLoadingTile(node.id) || this.tileCache.get(node.id) ||
+                (this.tilesInView && this.tilesInView[node.id])) {
+                continue;
+            }
+            pending.push(node);
+        }
+        record.spawned = true;
+        if (!pending.length) {
+            return;
+        }
+        this.loadTileQueue(pending);
+        // 这些子瓦片不在当前瓦片网格中，基类不会替它们标 current；
+        // loadTileQueue 登记时已是 current: true，这里再保险一次，
+        // 之后每帧由 markTiles() 续标，避免帧末 retireTiles() 误 abort。
+        for (let i = 0; i < pending.length; i++) {
+            const loading = this.tilesLoading[pending[i].id];
+            if (loading) {
+                this.markCurrent(loading, true);
+            }
+        }
+        this.setToRedraw();
+    }
+
+    markTiles() {
+        const counts = super.markTiles();
+        if (maptalks.GlobalConfig.vtEmptyTileHeal !== false &&
+            this._emptyTileChildren && this._emptyTileChildren.size) {
+            for (const [parentId, record] of this._emptyTileChildren) {
+                let hasLoadingChild = false;
+                for (let i = 0; i < record.ids.length; i++) {
+                    const loading = this.tilesLoading && this.tilesLoading[record.ids[i]];
+                    if (loading) {
+                        this.markCurrent(loading, true);
+                        hasLoadingChild = true;
+                    }
+                }
+                if (!hasLoadingChild && !this._isNoDataTile(parentId)) {
+                    this._emptyTileChildren.delete(parentId);
+                }
+            }
+        }
+        return counts;
+    }
+
+    _isNoDataTile(tileId) {
+        let tile = this.tilesInView && this.tilesInView[tileId];
+        if (!tile && this.tileCache) {
+            tile = this.tileCache.get(tileId);
+        }
+        return !!(tile && tile.image && tile.image._emptyNoData);
+    }
+
+    /**
+     * 【§27】把当前帧 tiles 中的 `_emptyNoData` 占位瓦片替换成已缓存的 z+1 子瓦片。
+     * 不复用基类的 childTiles 通道：基类在渲染器 settle（loading=false）时会清空
+     * `_childTiles`，把补位瓦片放进 childTiles 会在稳定帧被整体抹掉；这里直接
+     * 作为当前瓦片替换进 tiles，既保持完整瓦片语义（可正常 completeRender），
+     * 也让 stencil / _vtCurrentTiles / 淡入都按当前层级处理。
+     */
+    _replaceNoDataTilesWithChildren(tiles) {
+        if (!tiles || !tiles.length || maptalks.GlobalConfig.vtEmptyTileHeal === false) {
+            return tiles;
+        }
+        let replaced = null;
+        for (let i = 0; i < tiles.length; i++) {
+            const tile = tiles[i];
+            if (!tile || !tile.info || !tile.image || !tile.image._emptyNoData) {
+                if (replaced) {
+                    replaced.push(tile);
+                }
+                continue;
+            }
+            if (!replaced) {
+                replaced = tiles.slice(0, i);
+            }
+            const children = this._collectHealChildTiles(tile.info, 0);
+            for (let j = 0; j < children.length; j++) {
+                replaced.push(children[j]);
+            }
+        }
+        return replaced || tiles;
+    }
+
+    _collectHealChildTiles(info, depth) {
+        if (depth >= this._getEmptyTileChildFallbackMaxDepth()) {
+            return [];
+        }
+        const layer = this._getLayerOfTile(info.layer) || this.layer;
+        const bx = typeof info.idx === 'number' ? info.idx : info.x;
+        const by = typeof info.idy === 'number' ? info.idy : info.y;
+        const cz = info.z + 1;
+        const children = [];
+        for (let dy = 0; dy < 2; dy++) {
+            for (let dx = 0; dx < 2; dx++) {
+                const id = layer._getTileId(bx * 2 + dx, by * 2 + dy, cz, info.layer);
+                const tile = this._getReusableBackgroundTile(id);
+                if (!tile || !tile.info || !tile.image) {
+                    continue;
+                }
+                if (tile.image._emptyNoData) {
+                    // 子层级同样无数据时继续向下找，深度由 GlobalConfig 限制
+                    const grandChildren = this._collectHealChildTiles(tile.info, depth + 1);
+                    for (let i = 0; i < grandChildren.length; i++) {
+                        children.push(grandChildren[i]);
+                    }
+                } else {
+                    children.push(tile);
+                }
+            }
+        }
+        return children;
+    }
+
     _parseMVTData(url, err, data, timeStart, timeBudget) {
         if (timeStart == null) {
             timeStart = performance.now();
@@ -1029,7 +1447,11 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
         if (!data) {
             for (let i = 0; i < tiles.length; i++) {
                 const tileInfo = tiles[i];
-                this.consumeTile({ _empty: true }, tileInfo);
+                if (maptalks.GlobalConfig.vtEmptyTileHeal !== false) {
+                    this._healEmptyTile(url, tileInfo);
+                } else {
+                    this.consumeTile({ _empty: true }, tileInfo);
+                }
             }
             return;
         }
@@ -1274,28 +1696,35 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
                     continue;
                 }
                 const feas = tileData.data[j].features;
-                for (const p in feas) {
-                    const wrapper = feas[p];
-                    // Store tile reference on the painter feature wrapper.
-                    // In features:'id' mode, wrapper.feature is a string; otherwise it's
-                    // a full feature object.  The tile is needed by pick → identifyAsync.
-                    wrapper.tile = tileInfo;
-                    // Build featureId→tileInfo index only in features:'id' mode (lazy property fetch).
-                    // Normal mode pick → identifyAsync reads wrapper.tile directly, so keeping a
-                    // 65K-entry Map per tile here is pure overhead (Map.set + batch cleanup).
-                    if (layer.options['features'] === 'id' && tileInfo && tileInfo.id) {
-                        const inner = wrapper.feature;
-                        const fid = (typeof inner === 'string') ? inner : (inner && inner.id);
-                        if (fid) {
-                            this._featureTileMap.set(fid, tileInfo);
-                            if (this._featureTileMap.size > 65536) {
-                                // Iterator-based batch cleanup to avoid full keys array
-                                // allocation (~512KB for 65K entries). Map iterator gives
-                                // insertion-order traversal (oldest first).
-                                const iter = this._featureTileMap.keys();
-                                const removeCount = Math.floor(this._featureTileMap.size * 0.25);
-                                for (let k = 0; k < removeCount; k++) {
-                                    this._featureTileMap.delete(iter.next().value);
+                if (feas && feas.setTile) {
+                    // 【解析下沉·阶段一】惰性容器：仅登记瓦片引用（O(slot)），
+                    // wrapper.tile 注入与 features:'id' 的 featureId→tileInfo 登记
+                    // 推迟到首次访问包装时执行（见 _registerFeatureTile）。
+                    feas.setTile(tileInfo);
+                } else if (feas) {
+                    for (const p in feas) {
+                        const wrapper = feas[p];
+                        // Store tile reference on the painter feature wrapper.
+                        // In features:'id' mode, wrapper.feature is a string; otherwise it's
+                        // a full feature object.  The tile is needed by pick → identifyAsync.
+                        wrapper.tile = tileInfo;
+                        // Build featureId→tileInfo index only in features:'id' mode (lazy property fetch).
+                        // Normal mode pick → identifyAsync reads wrapper.tile directly, so keeping a
+                        // 65K-entry Map per tile here is pure overhead (Map.set + batch cleanup).
+                        if (layer.options['features'] === 'id' && tileInfo && tileInfo.id) {
+                            const inner = wrapper.feature;
+                            const fid = (typeof inner === 'string') ? inner : (inner && inner.id);
+                            if (fid) {
+                                this._featureTileMap.set(fid, tileInfo);
+                                if (this._featureTileMap.size > 65536) {
+                                    // Iterator-based batch cleanup to avoid full keys array
+                                    // allocation (~512KB for 65K entries). Map iterator gives
+                                    // insertion-order traversal (oldest first).
+                                    const iter = this._featureTileMap.keys();
+                                    const removeCount = Math.floor(this._featureTileMap.size * 0.25);
+                                    for (let k = 0; k < removeCount; k++) {
+                                        this._featureTileMap.delete(iter.next().value);
+                                    }
                                 }
                             }
                         }
@@ -1312,18 +1741,35 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
             // index), which already contain {feature, symbol}.  Normal mode keeps
             // the full feature objects from the worker payload.
             if (layer.options['features'] === 'id') {
-                const mergedFeatures = {};
+                const slotFeas = [];
                 for (let k = 0; k < tileData.data.length; k++) {
                     const pluginFeas = tileData.data[k] && tileData.data[k].features;
                     if (pluginFeas) {
+                        slotFeas.push(pluginFeas);
+                    }
+                }
+                if (maptalks.GlobalConfig.lazyPainterFeatures !== false) {
+                    // 惰性复合容器：跨 slot 按 key 取第一个命中的包装，保持按需构建
+                    tileData.features = mergeLazyFeatures(slotFeas);
+                } else {
+                    const mergedFeatures = {};
+                    for (let k = 0; k < slotFeas.length; k++) {
+                        const pluginFeas = slotFeas[k];
                         for (const key in pluginFeas) {
                             mergedFeatures[key] = pluginFeas[key];
                         }
                     }
+                    tileData.features = mergedFeatures;
                 }
-                tileData.features = mergedFeatures;
+            } else if (parsedFeatures && parsedFeatures.__shellCount !== undefined) {
+                // 【§23】壳列式惰性容器：直接引用，Object.values 会强制全量物化
+                // n 个壳对象并复制成数组，把省下的反序列化成本搬回主线程。
+                tileData.features = parsedFeatures;
             } else {
-                tileData.features = Object.values(parsedFeatures);
+                // 【§19-B5】worker 端 allFeas 已是 Array：稠密时直接引用（免
+                // Object.values 的 O(N) 复制，多个 repeatWorld 瓦片共享同一数组，
+                // 消费侧均为只读）；稀疏时 Object.values 压缩语义与旧版一致。
+                tileData.features = Array.isArray(parsedFeatures) ? parsedFeatures : Object.values(parsedFeatures);
             }
             tileData.styleCounter = data.styleCounter;
             this.onTileLoad(tileData, tileInfo)
@@ -1523,24 +1969,31 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
         if (this._hasGetData === undefined) {
             this._hasGetData = !!(layer.getData && layer.getData());
         }
-        const pluginFeas = convertToPainterFeatures(features, feaIndexes, i, symbol, layer, this._hasGetData, dataCompactStore);
-        // const pluginFeas = {};
-        // if (hasFeature(features)) {
-        //     //[feature index, style index]
-        //     for (let ii = 0, ll = feaIndexes.length; ii < ll; ii++) {
-        //         let feature = features[feaIndexes[ii]];
-        //         if (layer.options['features'] === 'id' && layer.getFeature) {
-        //             feature = layer.getFeature(feature);
-        //             feature.layer = i;
-        //         }
-        //         pluginFeas[feaIndexes[ii]] = {
-        //             feature,
-        //             symbol
-        //         };
-        //     }
-        // }
+        if (maptalks.GlobalConfig.lazyPainterFeatures !== false) {
+            // 【解析下沉·阶段一】惰性 painter-feature 容器：
+            // worker 已完成过滤（styledFeatures）、列式属性驻留（compactStore）与几何打包，
+            // 主线程解析阶段的 O(要素) 大头只剩 convertToPainterFeatures 的逐要素包装构建
+            // （proxyFea 的复制 + Proxy 创建 + 字符串驻留）。改为惰性容器：
+            // 此处仅 O(1) 登记引用，包装对象推迟到 pick/colorSymbol/fn-type 等
+            // 真正逐要素读取的路径按需构建并缓存；普通 fill/line/extrusion 绘制
+            // 只引用传递（geometry.properties.features），完全不触发构建。
+            // GlobalConfig.lazyPainterFeatures = false 可回退旧行为。
+            pluginData.features = createLazyPainterFeatures({
+                features,
+                feaIndexes,
+                layerId: i,
+                symbol,
+                layer,
+                copy: this._hasGetData,
+                compactStore: dataCompactStore,
+                isTileLayer: layer instanceof maptalks.TileLayer,
+                onFeatureResolved: (keyIdx, wrapper) => this._registerFeatureTile(keyIdx, wrapper)
+            });
+        } else {
+            const pluginFeas = convertToPainterFeatures(features, feaIndexes, i, symbol, layer, this._hasGetData, dataCompactStore);
+            pluginData.features = pluginFeas;
+        }
         delete pluginData.styledFeatures;
-        pluginData.features = pluginFeas;
         let data = pluginData.data;
         if (Array.isArray(data)) {
             // 多symbol返回的数据
@@ -1550,6 +2003,40 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
             isUpdated,
             layer: useDefault ? { layer: data.layer, type: data.type } : null
         };
+    }
+
+    /**
+     * features:'id' 模式的 featureId → tileInfo 登记（惰性化版本）。
+     * 原逻辑在 _processTileBatch 的逐 wrapper 循环中即时登记；解析下沉后包装
+     * 对象按需构建，登记推迟到首次访问包装时执行（容器 onFeatureResolved 回调）。
+     * pick → identifyAsync 主路径读 wrapper.tile（惰性构建时已注入），
+     * 本方法仅作为 batch fetch 的兜底索引，与旧行为等价。
+     */
+    _registerFeatureTile(keyIdx, wrapper) {
+        const layer = this.layer;
+        if (!layer || layer.options['features'] !== 'id') {
+            return;
+        }
+        const tileInfo = wrapper && wrapper.tile;
+        if (!tileInfo || !tileInfo.id) {
+            return;
+        }
+        const inner = wrapper.feature;
+        const fid = (typeof inner === 'string') ? inner : (inner && inner.id);
+        if (!fid) {
+            return;
+        }
+        this._featureTileMap.set(fid, tileInfo);
+        if (this._featureTileMap.size > 65536) {
+            // Iterator-based batch cleanup to avoid full keys array
+            // allocation (~512KB for 65K entries). Map iterator gives
+            // insertion-order traversal (oldest first).
+            const iter = this._featureTileMap.keys();
+            const removeCount = Math.floor(this._featureTileMap.size * 0.25);
+            for (let k = 0; k < removeCount; k++) {
+                this._featureTileMap.delete(iter.next().value);
+            }
+        }
     }
 
     _updateSchema(target, source) {
@@ -2562,6 +3049,30 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
                 }
             }
         });
+        // 【内存记账校准】geometry 构建后瓦片进入稳态（features 已清空、slot 已
+        // 替换为占位符），解析期快照 _memSize 严重高于稳态真实驻留（实测 3-9 倍），
+        // 会把每层 128MB 的 LRU 内存预算提前耗尽、导致过早驱逐与重复请求。
+        // 此处以稳态公式重算并刷新 tileCache 入账；_mergePointData 路径复用
+        // _createOneTile，同样被覆盖。设 vtMemorySizeCalibration=false 回退。
+        if (maptalks.GlobalConfig.vtMemorySizeCalibration !== false) {
+            this._refreshTileMemSize(tileInfo, tileData);
+        }
+    }
+
+    _refreshTileMemSize(tileInfo, tileData) {
+        const tileCache = this.tileCache;
+        if (!tileCache || !tileInfo || !tileData) {
+            return;
+        }
+        const cached = tileCache.get(tileInfo.id);
+        if (!cached || cached.image !== tileData) {
+            return;
+        }
+        tileData._memSize = estimateSteadyStateTileMemory(tileData);
+        // 重新入账：LRUCache.add 对已存在的 key 会先扣减旧记账、再按新
+        // _memSize 计入，同时刷新 LRU 时序（刚完成几何构建的瓦片必然是
+        // 最近使用的）。
+        tileCache.add(tileInfo.id, cached);
     }
 
     checkTileInQueue(tileData) {
@@ -3120,6 +3631,13 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
     }
 
     consumeTile(tileImage, tileInfo) {
+        // 【§27】父瓦片重试成功（重新拿到真实数据）时撤销子瓦片补位登记，
+        // 延时到达的 _spawnEmptyTileChildren 回调便不会再发 4 个多余请求。
+        if (this._emptyTileChildren && this._emptyTileChildren.size &&
+            this._emptyTileChildren.has(tileInfo.id) &&
+            !(tileImage && tileImage._emptyNoData)) {
+            this._emptyTileChildren.delete(tileInfo.id);
+        }
         if (tileImage && !tileImage._empty) {
             const [minAltitude, maxAltitude] = this._findTileAltitude(tileImage);
             tileInfo.minAltitude = minAltitude;

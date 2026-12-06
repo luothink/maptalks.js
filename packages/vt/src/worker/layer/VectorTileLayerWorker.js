@@ -52,11 +52,43 @@ export default class VectorTileLayerWorker extends LayerWorker {
     constructor(id, options, uploader, cache, loadings, callback) {
         super(id, options, uploader, cache, loadings);
         options = options || {};
+        // 【§22 URL-MVT】本图层写入过缓存的 url 集合：TILE_CACHE 是按
+        // urlTemplate 共享的全局缓存，expireTileCache 必须只清理本图层
+        // 的过期条目，不能按 cacheIndex 全表扫描（会误删其它图层的有效条目）。
+        this._cachedUrls = new Set();
         callback();
     }
 
     clearData() {
         this._abortRequests();
+    }
+
+    /**
+     * 【§22 URL-MVT】按本图层写入过的 url 集合清理 cacheIndex 不匹配的
+     * 过期条目（forceReload 后旧版本条目永不再命中，主动清理释放字节预算；
+     * 惰性清理见 getTileFeatures 命中分支）。仅清理 _cachedUrls 内的条目，
+     * 不影响共享 TILE_CACHE 中其它图层的条目。
+     * @param {number} cacheIndex - 当前图层的缓存版本号
+     * @param {Function} cb
+     */
+    expireTileCache(cacheIndex, cb) {
+        const cache = this._cache;
+        if (cache && typeof cacheIndex === 'number' && this._cachedUrls && this._cachedUrls.size) {
+            for (const url of Array.from(this._cachedUrls)) {
+                if (!cache.has(url)) {
+                    this._cachedUrls.delete(url);
+                    continue;
+                }
+                const entry = cache.get(url);
+                if (entry && entry.cacheIndex !== cacheIndex) {
+                    cache.remove(url);
+                    this._cachedUrls.delete(url);
+                }
+            }
+        }
+        if (cb) {
+            cb(null);
+        }
     }
 
     /**
@@ -97,6 +129,12 @@ export default class VectorTileLayerWorker extends LayerWorker {
                 doReadTile(err, data);
             }, 1);
         }
+        if (cached && cached.cacheIndex !== context.workerCacheIndex) {
+            // 【性能优化·第十轮】版本过期条目清理：workerCacheIndex 只增不减
+            // （forceReload 递增），旧版本条目永远无法再命中，却一直占用
+            // 缓存条目/字节预算，把热数据挤出。命中失败即删，释放资源。
+            this._cache.remove(url);
+        }
         //data from laodTileArray for custom
         const { tileArrayBuffer } = context;
         if (tileArrayBuffer) {
@@ -125,6 +163,7 @@ export default class VectorTileLayerWorker extends LayerWorker {
                         data: response && response.data,
                         cacheIndex: context.workerCacheIndex
                     });
+                    this._cachedUrls.add(url);
                 }
             } else if (response && response.data) {
                 hasData = true;
@@ -138,6 +177,7 @@ export default class VectorTileLayerWorker extends LayerWorker {
                             data: arrayBuffer,
                             cacheIndex: context.workerCacheIndex
                         });
+                        this._cachedUrls.add(url);
                     }
                     readTile();
                 };

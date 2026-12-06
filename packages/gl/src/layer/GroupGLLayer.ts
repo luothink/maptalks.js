@@ -427,10 +427,32 @@ export default class GroupGLLayer extends maptalks.Layer {
     }
 
     //@internal
-    _onLayerShowHide() {
+    _onLayerShowHide(e) {
         const renderer = (this as any).getRenderer();
         if (renderer) {
             renderer.setToRedraw();
+        }
+        // 【§23】skin 子图层显隐同步：地形开启时，hide 的 skin 层立即释放其
+        // 已缓存的蒙皮（skinImages/skinStatus/skinTileIds + _skinImageCache
+        // 纹理），否则旧底图蒙皮持续驻留并参与 FBO 合成——既污染画面（旧影像
+        // 叠在新底图上）又线性放大显存直至 OOM。show 时仅触发重绘，蒙皮由
+        // _prepareChildTerrainSkin 按需重建（skinStatus 缺失即触发）。
+        // Sync skin-layer visibility with terrain: freeing a hidden skin
+        // layer's cached skins immediately (instead of letting stale skins
+        // persist in every terrain tile's FBO) removes the memory multiplier
+        // that made terrain + basemap switching OOM, and stops stale imagery
+        // from being composited over the newly shown basemap.
+        const type = e && e.type;
+        if (this._terrainLayer && (type === 'hide' || type === 'show') && e.target && isTerrainSkin(e.target)) {
+            const terrainRenderer = (this._terrainLayer as any).getRenderer && (this._terrainLayer as any).getRenderer();
+            if (terrainRenderer) {
+                if (type === 'hide' && terrainRenderer._clearStaleSkins) {
+                    terrainRenderer._clearStaleSkins([e.target]);
+                }
+                if (terrainRenderer.setToRedraw) {
+                    terrainRenderer.setToRedraw();
+                }
+            }
         }
     }
 
@@ -942,7 +964,28 @@ export default class GroupGLLayer extends maptalks.Layer {
                         const terrainLayer = this._terrainLayer as any;
                         const terrainOpacity = terrainLayer && !isNil(terrainLayer.options.opacity) ? terrainLayer.options.opacity : 1;
                         if (terrainOpacity >= 1 - 1e-3) {
-                            return;
+                            // 【§22 白块修复】帧级兜底：本帧视锥内存在 terrainMesh
+                            // 已就绪但 skin FBO 尚无合成内容的地形瓦片时
+                            //（TerrainLayerRenderer._skinIncompleteInFrame），
+                            // TerrainPainter 会跳过这些瓦片；若底图也被无条件跳过，
+                            // 该区域只会露出地图背景（纯白）并随瓦片轮换固化。
+                            // 此时不 return，以瓦片原始不透明度绘制底图填充空洞。
+                            // 帧级判定：地形渲染器每帧重算标志，要么整帧画底图
+                            // 要么整帧跳过，保持"整帧全画或整帧不画"不变量。
+                            // 标志由地形渲染 pass 写入；底图先绘制时使用上一帧
+                            // 的值，一帧延迟对兜底显示无影响。
+                            const terrainRenderer = terrainLayer && terrainLayer.getRenderer && terrainLayer.getRenderer();
+                            const incompleteInFrame = (maptalks.GlobalConfig as any).terrainWhiteBlockFix !== false
+                                && terrainRenderer && (terrainRenderer as any)._skinIncompleteInFrame === true;
+                            if (!incompleteInFrame) {
+                                return;
+                            }
+                            const originalOpacity = layer.options.opacity;
+                            const baseOpacity = originalOpacity == null ? 1 : originalOpacity;
+                            layer.options.opacity = baseOpacity;
+                            const result = drawTileFn.call(renderer, ...args);
+                            layer.options.opacity = originalOpacity;
+                            return result;
                         }
                         const originalOpacity = layer.options.opacity;
                         const baseOpacity = originalOpacity == null ? 1 : originalOpacity;

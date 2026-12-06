@@ -55,7 +55,10 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
         delete image.data;
         delete image.loadTime;
         delete image.minAltitude;
-        const refKey = info.id + '-temp';
+        // 【§21】refKey 必须与 prepare 时实际登记的一致：prepare 已把 refKey 存在
+        // image._skinRefKey 上。旧实现用“当前传入 info.id”计算，temp 池复用时
+        // info 已换成新瓦片，旧 refKey 永远删不掉（refs 只增不减的来源之一）。
+        const refKey = image._skinRefKey || (info.id + '-temp');
 
         const skinImages = image.skinImages;
         const layerIds = skinImages && Object.keys(skinImages);
@@ -81,8 +84,18 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
         }
         delete image.sourceZoom;
         delete image.skinImages;
+        delete image._skinRefKey;
         delete image.skinStatus;
         delete image.skinTileIds;
+        // 【P0-3a】temp 池复用旧 terrain image 时必须一并清掉渲染态标记：
+        // skinHasContent 残留 true 会让 _isSkinReady 快路径把"旧 FBO 内容 + 新地形
+        // 几何"错当就绪直接上屏（蒙皮错位）；renderedZoom 残留会封住
+        // _renderTerrainMeshSkin 的重合成闸门，旧 FBO 内容永远不被替换。
+        // image.skin（FBO 本体）保留复用，首次重合成后 skinHasContent 会被重新置 true。
+        if (maptalks.GlobalConfig.terrainSkinRefreshOnTileArrival !== false) {
+            delete image.renderedZoom;
+            delete image.skinHasContent;
+        }
         if (image.debugTexture) {
             // need to rewrite debug text
             image.debugTexture.destroy();
@@ -95,13 +108,27 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
         while (parentTile && parentTile.image && (parentTile.image.sourceZoom === -1 || parentTile.image.originalError)) {
             parentTile = this.findParentTile(parentTile.info);
         }
+        // P2-2: 真机 profiling 显示父级回退的主要调用点是 getTempTileOnLoading
+        // （每帧为 loading 瓦片重建）与 loadTile（maxAvailableZoom 截断），两者都必须
+        // 同步返回 terrainData，无法直接异步化。改为缓存裁剪 + martini 结果：
+        // 重复请求 O(1) 命中，消除偶发 10ms+ 尖峰的重放。缓存条目只读
+        // （createTerrainMesh 仅取 positions/texcoords/triangles），但必须返回浅拷贝，
+        // 因为 _createMesh 会 delete tileImage.mesh，不能污染缓存对象。
+        const useCache = maptalks.GlobalConfig.terrainParentMartiniInWorker !== false;
+        const cacheKey = useCache ? this._parentTerrainCacheKey(tile, parentTile) : null;
+        if (useCache && this._parentTerrainCache && this._parentTerrainCache.has(cacheKey)) {
+            const cached = this._parentTerrainCache.get(cacheKey);
+            this._parentTerrainCache.delete(cacheKey);
+            this._parentTerrainCache.set(cacheKey, cached);
+            return Object.assign({}, cached);
+        }
         const res = tile.res;
         const error = this.getMap().pointAtResToDistance(1, 1, res);
         const clipped = parentTile && parentTile.image && parentTile.image.data && this._clipParentTerrain(parentTile, tile);
         const heights = clipped && clipped.data;
         const sourceZoom = heights && parentTile.image.sourceZoom !== -1 ? parentTile.info.z : -1;
         if (!heights || heights.width <= 1) {
-            // find sibling tile's minAltitude
+            // find sibling tile's minAltitude（不缓存：minAltitude 依赖兄弟瓦片动态变化）
             const minAltitude = this._findTileMinAltitude(tile, parentTile);
             return { data: createEmtpyTerrainHeights(minAltitude || 0, 5), minAltitude, mesh: EMPTY_TERRAIN_GEO, sourceZoom };
         }
@@ -109,8 +136,33 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
         const errorScale = this.layer._getErrorScale(tile.z);
         const hasSkirts = this.layer.options['hasSkirts'];
         const mesh = createMartiniData(error * errorScale, heights.data, terrainWidth, hasSkirts);
+        const result = { data: heights, mesh, sourceZoom, image: clipped.image };
+        if (useCache) {
+            this._cacheParentTerrain(cacheKey, result);
+        }
+        return result;
+    }
 
-        return { data: heights, mesh, sourceZoom, image: clipped.image };
+    //@internal P2-2: 父级回退结果的 LRU 缓存键（瓦片 id + 父级 id + 父级数据版本 + errorScale + hasSkirts）
+    _parentTerrainCacheKey(tile, parentTile) {
+        const pid = parentTile && parentTile.info && parentTile.info.id;
+        const sz = parentTile && parentTile.image && parentTile.image.sourceZoom;
+        const sk = this.layer.options['hasSkirts'] ? 1 : 0;
+        const es = this.layer._getErrorScale(tile && tile.z);
+        return (tile && tile.id) + '|' + (pid || '-') + '|' + (sz === undefined ? '-' : sz) + '|' + es + '|' + sk;
+    }
+
+    //@internal P2-2: 缓存上限 16 条（约 20-40MB），超限淘汰最旧条目
+    _cacheParentTerrain(key, result) {
+        const cache = this._parentTerrainCache || (this._parentTerrainCache = new Map());
+        if (cache.has(key)) {
+            cache.delete(key);
+        }
+        cache.set(key, Object.assign({}, result));
+        if (cache.size > 16) {
+            const oldest = cache.keys().next().value;
+            cache.delete(oldest);
+        }
     }
 
     _findTileMinAltitude(tile, parentTile) {
@@ -144,6 +196,26 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
                 tileImage.data = createEmtpyTerrainHeights(minAltitude || 0, 5);
                 tileImage.minAltitude = minAltitude;
                 tileImage.sourceZoom = -1;
+            } else if (maptalks.GlobalConfig.terrainParentMartiniInWorker !== false &&
+                this.workerConn && this.workerConn.isActive()) {
+                // P2-2: 父级回退的 createMartiniData 下沉到 worker，消除主线程同步卡帧。
+                // 消费被推迟到 worker 回传 mesh 之后；回调里校验瓦片未被 abort / renderer 未被移除。
+                this._createTerrainFromParentAsync(tileInfo, parentTile, (err, result) => {
+                    if (err || !result) {
+                        return;
+                    }
+                    // 等待期间瓦片可能已被 retire/abort（不在 tilesLoading/tilesInView/tileCache 中），丢弃结果。
+                    const stillWanted = (this.tilesLoading && this.tilesLoading[tileInfo.id]) ||
+                        (this.tilesInView && this.tilesInView[tileInfo.id]) ||
+                        (this.tileCache && this.tileCache.has(tileInfo.id));
+                    if (!stillWanted) {
+                        return;
+                    }
+                    this._createMesh(result, tileInfo);
+                    super.consumeTile(result, tileInfo);
+                    this._recenterMapOnTerrain(tileInfo);
+                });
+                return;
             } else {
                 tileImage = this._createTerrainFromParent(tileInfo, parentTile);
             }
@@ -151,6 +223,59 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
         this._createMesh(tileImage, tileInfo);
         super.consumeTile(tileImage, tileInfo);
         this._recenterMapOnTerrain(tileInfo);
+    }
+
+    // P2-2: 与 _createTerrainFromParent 相同的父级回退逻辑，但 createMartiniData
+    // 在 terrain worker 中执行；worker 不可用或失败时回退主线程同步执行。
+    _createTerrainFromParentAsync(tile, parentTile, cb) {
+        parentTile = parentTile || this.findParentTile(tile);
+        while (parentTile && parentTile.image && (parentTile.image.sourceZoom === -1 || parentTile.image.originalError)) {
+            parentTile = this.findParentTile(parentTile.info);
+        }
+        const res = tile.res;
+        const error = this.getMap().pointAtResToDistance(1, 1, res);
+        const clipped = parentTile && parentTile.image && parentTile.image.data && this._clipParentTerrain(parentTile, tile);
+        const heights = clipped && clipped.data;
+        const sourceZoom = heights && parentTile.image.sourceZoom !== -1 ? parentTile.info.z : -1;
+        if (!heights || heights.width <= 1) {
+            const minAltitude = this._findTileMinAltitude(tile, parentTile);
+            cb(null, { data: createEmtpyTerrainHeights(minAltitude || 0, 5), minAltitude, mesh: EMPTY_TERRAIN_GEO, sourceZoom });
+            return;
+        }
+        const terrainWidth = heights.width;
+        const finalError = error * this.layer._getErrorScale(tile.z);
+        const hasSkirts = this.layer.options['hasSkirts'];
+        const finish = (mesh) => {
+            cb(null, { data: heights, mesh, sourceZoom, image: clipped.image });
+        };
+        const runInWorker = () => {
+            // heights.data.slice() 副本：buffer 以 transferable 发给 worker，主线程原 heights 不受影响
+            // （tileImage.data 仍被纹理/高程查询使用，不可 transfer 原数组）。
+            const heightsCopy = heights.data.slice();
+            this.workerConn.triangulateFromHeights({ heights: heightsCopy, terrainWidth, error: finalError, hasSkirts }, (wErr, resp) => {
+                if (wErr || !resp || !resp.mesh) {
+                    // worker 失败：回退主线程同步执行
+                    const fallbackMesh = createMartiniData(finalError, heights.data, terrainWidth, hasSkirts);
+                    this._cacheParentTerrain(this._parentTerrainCacheKey(tile, parentTile),
+                        { data: heights, mesh: fallbackMesh, sourceZoom, image: clipped.image });
+                    finish(fallbackMesh);
+                    return;
+                }
+                // worker 结果回填 LRU 缓存：后续 getTempTileOnLoading/loadTile 对同一瓦片
+                // 可直接命中，不必再在主线程跑 createMartiniData。
+                this._cacheParentTerrain(this._parentTerrainCacheKey(tile, parentTile),
+                    { data: heights, mesh: resp.mesh, sourceZoom, image: clipped.image });
+                finish(resp.mesh);
+            });
+        };
+        if (maptalks.GlobalConfig.terrainParentMartiniInWorker !== false && this.workerConn && this.workerConn.isActive()) {
+            runInWorker();
+            return;
+        }
+        const syncMesh = createMartiniData(finalError, heights.data, terrainWidth, hasSkirts);
+        this._cacheParentTerrain(this._parentTerrainCacheKey(tile, parentTile),
+            { data: heights, mesh: syncMesh, sourceZoom, image: clipped.image });
+        finish(syncMesh);
     }
 
     _createMesh(tileImage, tileInfo) {
@@ -213,10 +338,111 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
         this._newTerrainTileCounter = 0;
         const skinCount = this.layer.getSkinCount();
         const visitedSkinTiles = new Set();
+        // 【§25 蒙皮残影修复】合成结果烘焙在地形瓦片的 skin FBO 纹理里。
+        // §24 的 skinOrder 失配自愈只在 _renderTerrainMeshSkin 被调用的
+        // "当前级瓦片"上生效；父级/祖先瓦片（z12/z13 等回退瓦片）不进入
+        // 合成循环，其 FBO 里仍带着已关闭图层（如管网线）的旧像素。
+        // 之后缩放时这些瓦片经父级回退上屏、或经 _getParentTerrainSkinMesh
+        // 垫底画进新瓦片 FBO → 管网残影（真机：关管网后 91 个缓存瓦片失配，
+        // 多轮缩放后仍有 36~71 个不刷新）。修复：图层集合变化帧一次性把
+        // 所有缓存瓦片中失配的 FBO 标记为 stale；本帧强制"整帧全画"
+        // （取消节流、对绘制集合统一重合成、强制 clear 旧像素）；此后 stale
+        // 瓦片进入绘制集时同样整帧自愈，垫底路径拒绝使用 stale/失配祖先。
+        // 设 GlobalConfig.terrainSkinLayerChangeSync === false 回退旧行为。
+        let forceFullSkinFrame = false;
+        const skinSync = maptalks.GlobalConfig.terrainSkinLayerChangeSync !== false;
+        let skinOrder = null;
+        if (skinSync) {
+            skinOrder = this.layer.getSkinLayers().map(layer => layer.getId()).join(',');
+            this._skinOrderThisFrame = skinOrder;
+            if (skinOrder !== this._lastSkinOrder) {
+                this._lastSkinOrder = skinOrder;
+                this._forEachCachedTile(tile => {
+                    const image = tile && tile.image;
+                    if (image && image.skin && image.skinOrder !== skinOrder) {
+                        image._skinOrderStale = true;
+                    }
+                });
+            }
+            const drawArrays = [tiles, parentTiles, childTiles, placeholders];
+            for (let a = 0; a < drawArrays.length && !forceFullSkinFrame; a++) {
+                const arr = drawArrays[a];
+                if (!arr || !arr.length) {
+                    continue;
+                }
+                for (let i = 0; i < arr.length; i++) {
+                    if (arr[i] && arr[i].image && arr[i].image._skinOrderStale) {
+                        forceFullSkinFrame = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            this._skinOrderThisFrame = null;
+        }
+        // 【§21 帧级不变量修复】节流判定必须先于 incompleteTiles 分支。
+        // 旧代码在节流判断之前无条件对 incompleteTiles 执行 _renderChildTerrainSkin：
+        // 缩放节流帧会出现“incomplete 瓦片的蒙皮按当前 zoom 重建、其余瓦片蒙皮
+        // 保持上一帧”的半帧重绘——同一个共享 skin texture 被不同 zoom 的内容
+        // 交叉合成进不同 terrain tile 的 FBO，产生涂抹/错位白块（真机图1/图2）。
+        // 修复：节流帧整帧跳过所有蒙皮重建（含 incompleteTiles），
+        // missedTiles 的入列保持不变（temp 地形网格仍每帧生成）。
+        // 设 GlobalConfig.terrainSkinFrameInvariant === false 可回退旧行为（A/B 用）。
+        const map = this.getMap();
+        const throttleOption = this.layer.options['terrainSkinRedrawIntervalOnZooming'];
+        let skipSkinRedraw = false;
+        if (map && map.isZooming && map.isZooming() && throttleOption !== 0) {
+            // 【§23 自适应节流】低帧率（帧耗时 > 固定间隔）下固定节流失效：
+            // 每一帧都"到期"→ 节流形同虚设 → 逐帧全量蒙皮 FBO 重合成
+            // （真机量化：z17 放大过渡 3.7fps、_renderTerrainMeshSkin 145 次/s）。
+            // 自适应依据有二：
+            // ① 帧间间隔（上一帧 _drawTiles 到本帧的墙钟时长）：蒙皮合成的
+            //    绘制命令异步排队到 GPU，CPU 侧耗时极小（实测全轮仅 5-12ms），
+            //    真实瓶颈在 GPU 绘制队列；帧间间隔是 GPU 背压的直接信号。
+            //    帧越慢跳过窗口越长，均衡点自动落在 ~50% 占空比，且不劣化
+            //    高帧率设备（16ms 帧 → 间隔保持配置值）。
+            // ② 全量蒙皮重绘的 CPU 耗时（_lastSkinRedrawCost，EMA 平滑）：
+            //    主线程侧兜底（碰撞/绘制准备等同步开销大的场景）。
+            // 上限 500ms 保证缩放结束后蒙皮仍由 renderedZoom 机制渐进收敛
+            // （Google 式渐进细化）。设 GlobalConfig.terrainSkinAdaptiveThrottle
+            // === false 回退固定间隔。
+            let interval = throttleOption > 0 ? throttleOption : 100;
+            if (maptalks.GlobalConfig.terrainSkinAdaptiveThrottle !== false) {
+                const nowTs = performance.now();
+                const frameDelta = this._lastSkinDrawTilesTs ? nowTs - this._lastSkinDrawTilesTs : 0;
+                this._lastSkinDrawTilesTs = nowTs;
+                let adaptive = 0;
+                if (frameDelta > interval) {
+                    adaptive = Math.min(frameDelta * 1.2, 500);
+                }
+                if (this._lastSkinRedrawCost > 0) {
+                    adaptive = Math.max(adaptive, Math.min(this._lastSkinRedrawCost * 1.5, 500));
+                }
+                if (adaptive > interval) {
+                    interval = adaptive;
+                }
+            }
+            const frameTime = this.getCurrentTimestamp();
+            if (!this._lastZoomSkinRedraw || frameTime - this._lastZoomSkinRedraw >= interval) {
+                this._lastZoomSkinRedraw = frameTime;
+            } else {
+                skipSkinRedraw = true;
+            }
+        } else {
+            this._lastZoomSkinRedraw = 0;
+        }
+        if (forceFullSkinFrame && skipSkinRedraw) {
+            // 【§25】集合变化帧强制整帧全画：覆盖 §23 节流判定，否则跳过窗口
+            // 会把 §24 的 skinOrder 失配自愈一起跳过，旧管网蒙皮持续显示。
+            skipSkinRedraw = false;
+            this._lastZoomSkinRedraw = this.getCurrentTimestamp();
+        }
         if (incompleteTiles && incompleteTiles.length) {
             pushIn(missedTiles, incompleteTiles.map(t => t.info));
-            for (let i = 0; i < skinCount; i++) {
-                this._renderChildTerrainSkin(i, incompleteTiles, visitedSkinTiles, skinImagesToDel);
+            if (!skipSkinRedraw || maptalks.GlobalConfig.terrainSkinFrameInvariant === false) {
+                for (let i = 0; i < skinCount; i++) {
+                    this._renderChildTerrainSkin(i, incompleteTiles, visitedSkinTiles, skinImagesToDel);
+                }
             }
         }
         //TODO tiles中如果存在empty瓦片，且sourceZoom精度不够的，可以重新切分精度更高的数据
@@ -226,12 +452,107 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
 
         // 集中对每个SkinLayer调用renderTerrainSkin，减少 program 的切换开销
         this._debugTile(tiles, 'drawTiles');
-        for (let i = 0; i < skinCount; i++) {
-            this._renderChildTerrainSkin(i, tiles, visitedSkinTiles, skinImagesToDel);
+        // 【P0 性能优化·蒙皮重绘节流】VT 蒙皮层（line/fill/extrusion 等 plugin）
+        // 的 needToRefreshTerrainTileOnZooming() 默认为 true，导致缩放期间
+        // needRefreshTerrainTile 恒为 true：每个地形瓦片的每个 skin 瓦片每帧
+        // 全量重绘（clear + plugin paint + updateCollision），N 个蒙皮瓦片 =
+        // N 倍主线程绘制与碰撞开销——这是"打开地形后缩放卡顿、瓦片缺块"的主要来源。
+        // 节流判定已在方法开头完成（§21：必须先于 incompleteTiles 分支），
+        // 节流帧整帧跳过 _prepareChildTerrainSkin + renderTerrainSkin，保持上一帧
+        // 的 skinImages / texture / skinStatus / renderedZoom 完全不变，
+        // 地形网格仍照常绘制（蒙皮纹理由 GPU 拉伸采样， 缩放中
+        // 不重绘瓦片内容的行为一致）。跳过 prepare 是关键：prepare 会创建新的
+        // 未初始化 skin texture，若只跳过绘制会采样到空白纹理（白块/色带）。
+        // 缩放结束后 isZooming=false 立即恢复逐帧全量重绘，由引擎原有的
+        // renderedZoom 机制自动补绘清晰内容。
+        // 设 terrainSkinRedrawIntervalOnZooming: 0 可恢复旧的逐帧重绘行为。
+        // 【§23 耗时记账】全量帧（未命中节流）测量"子层蒙皮准备 + FBO 重合成"
+        // 的真实耗时，写入 _lastSkinRedrawCost 供自适应节流使用。
+        // 只在缩放期间记账：空闲帧的蒙皮工作近似为零，若允许空闲帧记账，
+        // 会在下一次缩放开始时把自适应间隔拉回固定值（真机实测 0.1ms），
+        // 自适应节流失效。EMA 平滑抑制单帧毛刺。
+        // 注意 getCurrentTimestamp() 是本帧渲染时间戳（同帧内差值恒 0），
+        // 帧内耗时测量必须用 performance.now()。
+        const skinRedrawStart = (!skipSkinRedraw && map && map.isZooming && map.isZooming()) ? performance.now() : 0;
+        if (!skipSkinRedraw) {
+            for (let i = 0; i < skinCount; i++) {
+                this._renderChildTerrainSkin(i, tiles, visitedSkinTiles, skinImagesToDel);
+            }
         }
 
-        for (let i = 0; i < tiles.length; i++) {
-            this._renderTerrainMeshSkin(tiles[i].info, tiles[i].image);
+        // 【§22 白块修复】帧级扫描：本帧视锥内是否存在 terrainMesh 已就绪但
+        // skin FBO 尚无合成内容（!skin || skinHasContent !== true）的地形瓦片。
+        // 这类瓦片会被 TerrainPainter.addTerrainImage 跳过（tileImage.skin falsy
+        // 或无内容）；若底图同时被 GroupGLLayer 的 terrainOpacity>=1 逻辑完全
+        // 跳过，该区域只会露出地图背景（纯白）并随瓦片轮换固化。
+        // 帧级判定而非瓦片级例外：要么整帧允许底图绘制，要么整帧跳过，
+        // 保持"整帧全画或整帧不画"不变量。GroupGLLayer 读取该标志决定是否
+        // 以完整不透明度绘制底图填充空洞（一帧内底图先于地形绘制时用上一帧
+        // 的标志，一帧延迟对兜底显示无影响）。
+        const fixWhiteBlock = maptalks.GlobalConfig.terrainWhiteBlockFix !== false;
+        if (fixWhiteBlock) {
+            this._skinIncompleteInFrame = this._hasIncompleteTerrainSkin(tiles, parentTiles, childTiles, placeholders);
+        } else {
+            this._skinIncompleteInFrame = false;
+        }
+
+        // 【§22 CPU 优化 / §23 帧级不变量】缩放节流帧整帧跳过
+        // _renderTerrainMeshSkin 的 FBO 重合成：真机量化
+        // _renderTerrainMeshSkin ≈22.4 次/帧、≈14.4ms/帧累计
+        // （pitch72 激进负载），是缩放期最大主线程热点之一。蒙皮纹理与
+        // skinImages / skinStatus / renderedZoom 全部保持上一帧内容，GPU 拉伸
+        // 采样继续工作（ 缩放中不重绘瓦片内容的行为一致）。
+        // §23：节流帧统一整帧跳过，包括"本帧出现尚未创建 skin FBO 的
+        // 新地形瓦片"的情况：
+        // §21 真机教训——单瓦片级重绘会让同一共享 skin texture 在不同瓦片
+        // 上呈现不同 zoom 内容，产生涂抹/深色多边形撕裂（本轮 A/B 复现）。
+        // 新瓦片在无蒙皮期间由 §22 白块兜底（_skinIncompleteInFrame →
+        // GroupGLLayer 画底图填充空洞），并在下一个全量帧统一创建并合成
+        // （间隔上限 500ms，即至少 2 次/秒）。要么整帧全画或整帧不画，
+        // 不做瓦片级例外。
+        let skipMeshSkinComposite = false;
+        if (skipSkinRedraw && maptalks.GlobalConfig.terrainSkinFBOThrottle !== false) {
+            skipMeshSkinComposite = true;
+        }
+        if (!skipMeshSkinComposite) {
+            const composed = new Set();
+            const composeTile = tile => {
+                if (!tile || !tile.info || !tile.image || !tile.image.terrainMesh) {
+                    return;
+                }
+                const key = tile.info.id;
+                if (composed.has(key)) {
+                    return;
+                }
+                composed.add(key);
+                this._renderTerrainMeshSkin(tile.info, tile.image);
+            };
+            for (let i = 0; i < tiles.length; i++) {
+                composeTile(tiles[i]);
+            }
+            // 【§25】父级/子级/占位瓦片中带 stale 标记的旧 FBO 也必须在同一
+            // 全量帧内重合成（这些瓦片原本不进入合成循环，是残影的主要来源）。
+            // 帧级判定：只要有 stale 瓦片进入绘制集，forceFullSkinFrame 已让
+            // 当前级瓦片整帧全画，不做单瓦片级跳过，保持帧级不变量。
+            if (skinSync) {
+                const extraArrays = [parentTiles, childTiles, placeholders];
+                for (let a = 0; a < extraArrays.length; a++) {
+                    const arr = extraArrays[a];
+                    if (!arr || !arr.length) {
+                        continue;
+                    }
+                    for (let i = 0; i < arr.length; i++) {
+                        if (arr[i] && arr[i].image && arr[i].image._skinOrderStale) {
+                            composeTile(arr[i]);
+                        }
+                    }
+                }
+            }
+        }
+        if (skinRedrawStart) {
+            const cost = performance.now() - skinRedrawStart;
+            this._lastSkinRedrawCost = this._lastSkinRedrawCost ?
+                this._lastSkinRedrawCost * 0.5 + cost * 0.5 : cost;
         }
 
         for (let i = 0; i < skinImagesToDel.length; i++) {
@@ -245,6 +566,49 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
 
         this._clearCachdeSkinImages();
         return super._drawTiles(...arguments);
+    }
+
+    /**
+     * 【§22 白块修复】帧级扫描当前帧所有可能被绘制的地形瓦片，判断是否存在
+     * terrainMesh 已创建但 skin FBO 尚无合成内容的瓦片。扫描范围与
+     * _drawTiles / drawTile 的实际绘制集合对齐：当前瓦片、父级、子级、
+     * 占位瓦片、tilesInView 与 temp 瓦片池。
+     */
+    _hasIncompleteTerrainSkin(tiles, parentTiles, childTiles, placeholders) {
+        const check = tile => {
+            const image = tile && tile.image;
+            // 只有真正会被 TerrainPainter 绘制的瓦片（terrainMesh 存在）才算数：
+            // 尚无 terrainMesh 的瓦片本就不会进入渲染集，不会产生白块。
+            return !!(image && image.terrainMesh && (!image.skin || image.skinHasContent !== true));
+        };
+        const tileArrays = [tiles, parentTiles, childTiles, placeholders];
+        for (let a = 0; a < tileArrays.length; a++) {
+            const arr = tileArrays[a];
+            if (!arr || !arr.length) {
+                continue;
+            }
+            for (let i = 0; i < arr.length; i++) {
+                if (check(arr[i])) {
+                    return true;
+                }
+            }
+        }
+        const tilesInView = this.tilesInView;
+        if (tilesInView) {
+            for (const p in tilesInView) {
+                if (check(tilesInView[p])) {
+                    return true;
+                }
+            }
+        }
+        if (this._tempTilesPool) {
+            for (const tile of this._tempTilesPool.data.values()) {
+                if (check(tile)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     _getTempTilesForMissed(missedTiles, skinImagesToDel) {
@@ -305,28 +669,55 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
         if (!this._skinImageCache) {
             return;
         }
-        // 每十秒对skinImageCache做一次统一的排查回收，将没人引用的图片删除掉
+        // 每秒对skinImageCache做一次统一的排查回收，将没人引用的图片删除掉
         // 虽然流程中尽量做了删除，但skinImageCache中仍会出现没人引用的冗余image对象
         // 因为排查困难，且未来的逻辑修改可能会带来新的内存泄露，采用该机制至少能彻底防止skinImageCache中的
+        // 【§21 refs 泄漏修复】refKey = terrainTileInfo.id(+ '-temp')，随缩放与
+        // temp 瓦片轮换不断变化。旧实现只在蒙皮瓦片离开 currentSkins 时删除
+        // “当前” refKey，且 _resetTerrainImage 用“新”瓦片 id 计算 refKey（应为
+        // 旧 id），tilesInView 覆盖等非正式退役路径也不删 —— refs 只增不减：
+        // _drawTiles 的 `refs.size` 判断永不触发删除，_skinImageCache 与其中
+        // cached.tile 强引用的 skin 瓦片持续增长（真机实测 27s 内 cache
+        // 341→483、refsSum 733→801、堆 +273MB ≈ +10MB/s）。
+        // 修复：sweep 时收集所有仍存活地形瓦片的 refKey 集合，将 refs 中不在
+        // 集合内的 key 全部裁剪；条目不再被任何 currentSkins 引用即整个删除
+        // （移除旧实现的 `!currentImages.size` 早退，无当前瓦片时也应清空缓存）。
         const currentTimestamp = this.getCurrentTimestamp();
         if (this._clearSkinImageTimestamp && currentTimestamp - this._clearSkinImageTimestamp < 1000) {
             return;
         }
         const currentImages = new Set();
+        const validRefKeys = new Set();
         this._forEachCachedTile(tile => {
+            if (tile.info && tile.info.id && tile.image) {
+                validRefKeys.add(tile.image.temp ? tile.info.id + '-temp' : tile.info.id);
+            }
             this._collectSkinImages(tile, currentImages);
         });
 
-
+        // 【§21.2 保留旧早退·关键】currentImages 为空 = skin 调度暂时失效
+        // （负载后 pitch/zoom 状态下 skin 层 tilesInView 可为 0，prepare 每帧
+        // miss、currentSkins 清空）。此时绝不能清洗缓存：一旦把 _skinImageCache
+        // 全删并连带 removeTileCache 清空蒙皮层（如 VT）瓦片缓存，prepare 将
+        // 永远 miss → 每帧重新入队加载 → worker 反复解析回传 → 堆以 ~20MB/s
+        // 无限暴涨（真机复现：静置 30s +680MB，页面最终 OOM）。
+        // 旧实现的该早退正是防住这条死循环的关键，必须保留。
         if (!currentImages.size) {
             return;
         }
 
-        this._skinImageCache.forEach((v, id) => {
+        this._skinImageCache.forEach((cached, id) => {
             if (!currentImages.has(id)) {
-                // console.log('deleted:', id);
-                this._deleteSkinImage(this._skinImageCache.get(id));
+                this._deleteSkinImage(cached);
                 this._skinImageCache.delete(id);
+                return;
+            }
+            if (maptalks.GlobalConfig.terrainSkinFrameInvariant !== false && cached && cached.refs && cached.refs.size) {
+                for (const refKey of cached.refs) {
+                    if (!validRefKeys.has(refKey)) {
+                        cached.refs.delete(refKey);
+                    }
+                }
             }
         });
         this._clearSkinImageTimestamp = currentTimestamp;
@@ -339,6 +730,13 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
             return;
         }
         for (let i = 0; i < layerIds.length; i++) {
+            // 【§24 业务裁剪】隐藏/关闭图层的蒙皮资源不再计入存活集合：
+            // sweep 时其 skin 瓦片纹理被释放（_deleteSkinImage），显隐切换后
+            // 隐藏层零资源驻留；重新开启时由 _prepareChildTerrainSkin 重建。
+            const skinLayer = this.layer.getSkinLayerById(layerIds[i]);
+            if (!skinLayer || !skinLayer.isVisible()) {
+                continue;
+            }
             const currentSkins = skinImages[layerIds[i]] && skinImages[layerIds[i]].currentSkins;
             if (currentSkins) {
                 for (const tileId of currentSkins) {
@@ -351,6 +749,17 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
 
     _renderChildTerrainSkin(skinIndex, terrainTiles, visitedSkinTiles, skinImagesToDel) {
         const skinLayer = this.layer.getSkinLayer(skinIndex);
+        // 【§23】隐藏的 skin 层（如未激活的底图分组、关闭的管网 VT 层）不参与
+        // 蒙皮合成：否则每个地形瓦片都会为隐藏层拉瓦片、画蒙皮、合成 FBO，
+        // 内存按 skin 层数线性放大（本平台 11 个子图层 9 个隐藏），负载下
+        // 数分钟即 OOM；隐藏层的旧蒙皮还会被错误合成进地形画面。
+        // Hidden skin layers (inactive basemap groups, disabled GW VT layers)
+        // must not participate in skin preparation/composition: otherwise every
+        // terrain tile downloads and paints skins for invisible layers, memory
+        // scales linearly with registered skin layers and leads to OOM.
+        if (!skinLayer || !skinLayer.isVisible()) {
+            return;
+        }
         const renderer = skinLayer.getRenderer();
         if (!renderer) {
             return;
@@ -380,7 +789,10 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
             }
         }
         // render terrain skin of skin layer
-        renderer.renderTerrainSkin(this.device, this.layer, layerSkinImages);
+        // 全部瓦片命中缓存（无变化）时不再进入 VT 渲染器，避免空遍历
+        if (layerSkinImages.length) {
+            renderer.renderTerrainSkin(this.device, this.layer, layerSkinImages);
+        }
     }
 
     _prepareMask(terrainTileInfo, tileImage) {
@@ -413,7 +825,13 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
         if (!mesh) {
             return false;
         }
+        // 【§23】skin 层可能在列表刷新后被移除（stale skin 缓存仍持有其 id），
+        // 或已隐藏：此处必须容错，避免 skinLayer undefined 直接抛 TypeError
+        // 打断整帧蒙皮管线（_prepareChildTerrainSkin 抛异常 = 整帧全不画）。
         const skinLayer = this.layer.getSkinLayerById(skinLayerId);
+        if (!skinLayer || !skinLayer.isVisible()) {
+            return false;
+        }
         const renderer = skinLayer.getRenderer();
         if (!renderer) {
             return false;
@@ -467,7 +885,14 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
 
         let scale = getSkinTileScale(myRes, myTileSize, res, tileSize);
 
+        const mapZoom = map.getZoom();
         let skinTileIds = terrainTileImage.skinTileIds[skinLayerId];
+        if (skinTileIds && skinTileIds._mapZoom !== mapZoom) {
+            // 【P0-3a】zoom 变化后使缓存的蒙皮瓦片编号失效：skinTileIds 一旦生成就被
+            // 冻结复用，若蒙皮层的分辨率/配置随 zoom 漂移，会一直用旧 zoom 算出的
+            // 瓦片编号合成蒙皮（父级占位久久不换新）。zoom 未变时命中缓存，零开销。
+            skinTileIds = terrainTileImage.skinTileIds[skinLayerId] = null;
+        }
         if (!skinTileIds) {
             const terrainTileScaleY = this.layer['_getTileConfig']().tileSystem.scale.y;
             const maxAvailableZoom = skinLayer.options.maxAvailableZoom;
@@ -476,6 +901,7 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
                 zoom = maxAvailableZoom;
             }
             skinTileIds = terrainTileImage.skinTileIds[skinLayerId] = getCascadeTileIds(skinLayer, x, y, zoom, nw, offset, terrainTileScaleY, scale, SKIN_LEVEL_LIMIT);
+            skinTileIds._mapZoom = mapZoom;
         }
         const level0 = skinTileIds['0'];
         let complete = true;
@@ -492,13 +918,13 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
             const isErroredTile = !!(cachedTile && cachedTile.image && cachedTile.image.loadTime === 0);
             if (!cachedTile || isErroredTile) {
                 complete = false;
+                const skinTile = level0[i];
                 // 栅格蒙皮按需加载缺失瓦片；drawTileOnTerrain 图层（如 VectorTile）
                 // 需要完整瓦片上下文，仍由其 getTiles/getSkinTiles 调度，不能直接调用
                 // 栅格式 loadTile，否则会因缺少 extent2d 等字段中断整帧渲染。
                 // 加载失败的瓦片只回退到父级蒙皮，不做逐帧重试，
                 // 避免 60fps 高频打请求（errored 瓦片按需重载，不无限轮询）。
                 if (!renderer.drawTileOnTerrain && !isErroredTile) {
-                    const skinTile = level0[i];
                     const tilesLoading = renderer.tilesLoading;
                     if ((!tilesLoading || !tilesLoading[skinTile.id]) && !renderer._tileQueueIds.has(skinTile.id)) {
                         const res = skinLayer.getSpatialReference().getResolution(skinTile.z);
@@ -510,9 +936,48 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
                         renderer.loadTileQueue([tileInfo]);
                     }
                 }
-                const parentTile = renderer.findParentTile(level0[i]);
+                // 【P0-4】findParentTile 记忆化：非金字塔模式下每次调用要沿
+                // zoomDiff（可达 14 级）逐级 getResolution + getTileIndex，
+                // 真机实测 ~9s 工作负载 27 万次 / 1.8s。命中 memo 时改用
+                // _getReusableBackgroundTile（LRUCache.get + tilesInView +
+                // snapshot，O(1)、无 abort 副作用）重验父级仍可用；父级被
+                // 驱逐或负缓存过期时才回退完整查找。负缓存 TTL 500ms，
+                // 避免视口内持续无父级的瓦片每帧走长链。
+                const nowT = Date.now();
+                if (maptalks.GlobalConfig.terrainSkinChurnFix === false) {
+                    // 【P0-4 回退开关】关闭时恢复旧行为（逐帧 findParentTile 长链）
+                    const parentTile = renderer.findParentTile(skinTile);
+                    if (parentTile) {
+                        tiles.push(parentTile);
+                    }
+                    continue;
+                }
+                let parentMemo = renderer._skinParentMemo;
+                if (!parentMemo) {
+                    parentMemo = renderer._skinParentMemo = new Map();
+                } else if (parentMemo.size > 2048) {
+                    parentMemo.clear();
+                }
+                const memo = parentMemo.get(skinTile.id);
+                let parentTile = null;
+                if (memo && memo.tileId) {
+                    parentTile = renderer._getReusableBackgroundTile(memo.tileId) || null;
+                } else if (memo && nowT - memo.time < 500) {
+                    // 负缓存命中：近期查找过且无可用父级，跳过长链查找
+                    continue;
+                } else if (memo) {
+                    parentMemo.delete(skinTile.id);
+                }
+                if (!parentTile) {
+                    parentTile = renderer.findParentTile(skinTile);
+                }
                 if (parentTile) {
+                    // tileCache 的键即 tileInfo.id（见 TileLayerRendererable
+                    // 的 tileCache.add），memo 存同一 id 供下次 O(1) 重验
+                    parentMemo.set(skinTile.id, { tileId: (parentTile.info && parentTile.info.id) || parentTile.id, time: nowT });
                     tiles.push(parentTile);
+                } else {
+                    parentMemo.set(skinTile.id, { tileId: null, time: nowT });
                 }
                 continue;
             }
@@ -570,6 +1035,10 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
         if (terrainTileImage.temp) {
             refKey += '-temp';
         }
+        // 【§21】把本次实际登记到 cached.refs 的 refKey 存在 image 上，
+        // _resetTerrainImage / _deleteTerrainImage 删除时读同一个值，
+        // 避免旧实现用“当前传入 info.id”重算导致 temp 池复用时删错 key。
+        terrainTileImage._skinRefKey = refKey;
 
         // 为每个 skin tile 创建一个 skin texture
         // 当 skin tile 范围比 terrain tile 更大时，每个 skin tile 只需绘制一次
@@ -595,14 +1064,38 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
         this._clearPrevSkinImages(terrainTileInfo, terrainTileImage, prevSkins, currentSkins, skinImagesToDel);
 
         // }
+        // 【P0-3a 回退开关】terrainSkinRefreshOnTileArrival: 默认 true（新行为），
+        // 置 false 可回到"新蒙皮瓦片到位也不重合成"的旧行为，用于真机 A/B 对比。
+        const skinRefreshOnTileArrival = maptalks.GlobalConfig.terrainSkinRefreshOnTileArrival !== false;
         if (updated) {
             this._newTerrainTileCounter++;
+            // 【P0-3a·核心修复】本次是真正的蒙皮重建（蒙皮瓦片集合/版本发生变化）。
+            // 根因：此前新蒙皮瓦片到位后仅更新了 skinImages，而
+            // _renderTerrainMeshSkin 的 _needRefreshTerrainSkins(renderedZoom) 闸门
+            // 在 renderedZoom === 当前 zoom 时直接 return 跳过，导致刚合成的
+            // "父级回退拉伸占位"永远留在 FBO 里，新瓦片到位也不重合成——
+            // 这就是缩放跳级后地形蒙皮长时间模糊、不清晰的根因。
+            // 删除 renderedZoom 让重合成闸门在本帧立即打开，把新到手的清晰
+            // 蒙皮瓦片合成进 FBO；合成完成后 renderedZoom 会在
+            // _renderTerrainMeshSkin 末尾按当前 zoom 自动恢复，不会死循环。
+            // needRefreshTerrainTile 为 true（缩放中/动画）时 renderedZoom 与当前
+            // zoom 本就不相等，闸门已放行，无需删除。
+            if (skinRefreshOnTileArrival && !needRefreshTerrainTile) {
+                delete terrainTileImage.renderedZoom;
+            }
         }
         terrainTileImage.skinImages[skinLayerId] = skinImages;
 
         skinLayer.fire('renderterrainskin', { tile: terrainTileInfo, skinTiles: tiles });
         if (complete) {
             terrainTileImage.skinStatus[skinLayerId] = 1;
+        } else if (maptalks.GlobalConfig.terrainSkinRefreshOnTileArrival !== false) {
+            // 【P0-3a】合成不完整（仍有蒙皮瓦片缺失/加载失败，靠父级回退垫底）时
+            // 显式置 0，让 skinStatus 与实际状态一致：否则 status 可能残留上一次
+            // complete 合成留下的 1，后续帧会被上方 `status && !needRefreshTerrainTile`
+            // 早退闸门拦住，真正的新蒙皮瓦片到位后永远无法触发重建。
+            // 置 0 与旧实现中的 undefined 一样为 falsy，不影响任何就绪判断。
+            terrainTileImage.skinStatus[skinLayerId] = 0;
             // save some memory
             // if (!needRefresh) {
             //     terrainTileImage.skinTileIds = [];
@@ -636,7 +1129,26 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
     }
 
     _saveCachedSkinImage(id, cached) {
-        // console.log(this._skinImageCache.size);
+        if (!this._skinImageCache) {
+            this._skinImageCache = new Map();
+        }
+        // 【§22 skinCache 软上限】terrainSkinCacheMaxEntries > 0 时作为极端
+        // 场景的保险丝：超出上限按插入序（Map 顺序 = 最旧优先）清理无引用
+        // 条目；全被引用则暂时超限，不强行删除（引用清理由 §21 sweep 负责）。
+        // 默认 0 = 关闭：§21 修复后真机量化该缓存收敛且 stale=0，无需常规限制。
+        const maxEntries = maptalks.GlobalConfig.terrainSkinCacheMaxEntries;
+        if (maxEntries > 0 && this._skinImageCache.size >= maxEntries && !this._skinImageCache.has(id)) {
+            for (const [cacheId, entry] of this._skinImageCache) {
+                if (this._skinImageCache.size < maxEntries) {
+                    break;
+                }
+                if (entry && entry.refs && entry.refs.size) {
+                    continue;
+                }
+                this._deleteSkinImage(entry);
+                this._skinImageCache.delete(cacheId);
+            }
+        }
         this._skinImageCache.set(id, cached);
     }
 
@@ -651,13 +1163,38 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
         // if (!skinImages) {
         //     return;
         // }
+        const stale = terrainTileImage._skinOrderStale === true;
         const isSkinReady = this._isSkinReady(terrainTileImage);
         if (!isSkinReady) {
             delete terrainTileImage.renderedZoom;
         }
-        const needRefreshSkins = this._needRefreshTerrainSkins(terrainTileImage.renderedZoom);
+        let needRefreshSkins = this._needRefreshTerrainSkins(terrainTileImage.renderedZoom);
+        if (stale) {
+            // 【§25】强制重合成：即使 renderedZoom 仍等于当前 zoom（idle 显隐
+            // 切换），也必须擦掉 FBO 里烘焙的旧图层组合像素。
+            needRefreshSkins = true;
+        }
+        if (!needRefreshSkins) {
+            // 【§24 业务裁剪】skin 层集合变化（图层显隐/业务开关）后，
+            // 已合成瓦片的 skinOrder 与当前可见集合不一致 → 必须重合成，
+            // 否则 idle 下（renderedZoom===zoom 且 skinHasContent 快路径）
+            // 地形蒙皮永远停留在旧图层组合的画面（旧底图影像残留、已关闭
+            // 的管网层仍显示在地形上）。同一帧内所有失配瓦片全部重合成，
+            // 保持"整帧全画或整帧不画"不变量；重合成后 skinOrder 更新为
+            // 新集合，条件自恢复稳定。
+            const skinLayers = this.layer.getSkinLayers();
+            const skinOrder = skinLayers.map(layer => layer.getId()).join(',');
+            if (terrainTileImage.skin && terrainTileImage.skinOrder !== skinOrder) {
+                needRefreshSkins = true;
+            }
+        }
         if (!needRefreshSkins) {
             return;
+        }
+        if (stale) {
+            // 【§25】先置无内容：旧 FBO 即将被强制 clear；只有本帧确有
+            // 可见层蒙皮瓦片合成成功才重新置 true，避免旧像素上屏。
+            terrainTileImage.skinHasContent = false;
         }
         const skinCreated = !terrainTileImage.skin;
         if (skinCreated) {
@@ -668,6 +1205,14 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
             // 避免采样空白/白色 FBO 在影像上输出一块纯白矩形。
             terrainTileImage.skinHasContent = false;
         }
+        // 【§24】无条件记录本次合成使用的 skin 层集合（skinOrder），
+        // 与 _renderTerrainMeshSkin 入口的失配检测配对自愈：即使本瓦片
+        // 尚无 skinImages（蒙皮层尚未 prepare），也必须把 skinOrder 更新为
+        // 当前集合，否则失配条件恒真 → 每帧空重合成死循环。
+        terrainTileImage.skinOrder = this.layer.getSkinLayers().map(layer => layer.getId()).join(',');
+        // 【§25】本次整帧重合成已擦除旧集合内容，清除 stale 标记；
+        // 缓存中尚未进入绘制集的瓦片保持标记，待其被绘制/垫底时自愈或拒绝。
+        delete terrainTileImage._skinOrderStale;
 
         this._initSkinShader();
         const enableDebug = this.layer.options.debug;
@@ -680,9 +1225,13 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
         if (skinImages) {
             const isWebGPU = !!this.device.wgpu;
             const skinLayers = this.layer.getSkinLayers();
-            terrainTileImage.skinOrder = skinLayers.map(layer => layer.getId()).join(',');
             for (let i = 0; i < skinLayers.length; i++) {
                 const id = skinLayers[i].getId();
+                // 【§23】隐藏层的残留蒙皮不参与合成（切底图后旧底图蒙皮
+                // 按注册顺序叠加在新底图之上，表现为"地形画面是旧影像"）。
+                if (!skinLayers[i].isVisible()) {
+                    continue;
+                }
                 const layerSkinImages = skinImages[id];
                 if (!layerSkinImages || !layerSkinImages.length) {
                     continue;
@@ -698,10 +1247,15 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
                     const hasOffset = (tile.info.offset[0] || tile.info.offset[1]);
                     if (hasOffset && terrainTileInfo.skinTileIds) {
                         const skinTileIds = terrainTileInfo.skinTileIds[layer.getId()];
-                        for (let j = 0; j < skinTileIds.length; j++) {
-                            if (tile.info.x === skinTileIds[j].x && tile.info.y === skinTileIds[j].y) {
-                                tile.info.offset = skinTileIds[j].offset;
-                                break;
+                        // 【§23】skinTileIds 与 skinImages 可能异步失同步
+                        // （_clearStaleSkins 只清其一、或该层蒙皮尚未 prepare），
+                        // undefined 直接取 .length 会打断整帧合成。
+                        if (skinTileIds) {
+                            for (let j = 0; j < skinTileIds.length; j++) {
+                                if (tile.info.x === skinTileIds[j].x && tile.info.y === skinTileIds[j].y) {
+                                    tile.info.offset = skinTileIds[j].offset;
+                                    break;
+                                }
                             }
                         }
 
@@ -769,7 +1323,7 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
         // (or when it was just created). Clearing it on frames where the skin
         // tiles are still loading leaves a blank texture that the terrain mesh
         // then samples -> solid white tile rectangles / flicker.
-        if (skinCreated || meshes.length || (debugMeshes && debugMeshes.length)) {
+        if (skinCreated || meshes.length || stale || (debugMeshes && debugMeshes.length)) {
             const fboClear = {
                 color: layerColors && layerColors.length ? [1, 1, 1, 1] : [0, 0, 0, 0],
                 depth: 1,
@@ -796,7 +1350,24 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
             terrainTileImage.skinHasContent = true;
         }
         if (isSkinReady) {
-            terrainTileImage.renderedZoom = map.getZoom();
+            // 【§22 白块修复】只有 skin FBO 已合成真实内容（skinHasContent===true）
+            // 才固化 renderedZoom。旧实现在 _isSkinReady 快路径（skinStatus 全 1
+            // 但 FBO 实际无内容）也写入 renderedZoom，下一帧
+            // _needRefreshTerrainSkins(renderedZoom) 判定无需重绘 → 瓦片永远不会
+            // 被重新合成 → 底图又被 terrainOpacity>=1 跳过 → 纯白瓦片固化。
+            // 未就绪时删除 renderedZoom，让下一帧 _needRefreshTerrainSkins
+            // 返回 true 继续重试合成。
+            if (terrainTileImage.skinHasContent === true) {
+                terrainTileImage.renderedZoom = map.getZoom();
+            } else if (stale) {
+                // 【§25】stale 且本帧无可用蒙皮瓦片：FBO 已强制 clear（旧
+                // 内容已擦除），保留 renderedZoom 防止空瓦片每帧重合成死循环；
+                // 新蒙皮瓦片到达时由 §22 skinRefreshOnTileArrival 删除
+                // renderedZoom 触发重建。
+                terrainTileImage.renderedZoom = map.getZoom();
+            } else {
+                delete terrainTileImage.renderedZoom;
+            }
         }
     }
 
@@ -820,6 +1391,10 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
         if (!z || z <= 0) {
             return null;
         }
+        // 【§25】垫底祖先必须是按当前 skin 图层集合合成的有效 FBO：
+        // 失配祖先（如仍烘焙着已关闭管网线的 z12/z13 瓦片）不能画进新瓦片
+        // 的 FBO，否则残影会随缩放固化；继续向上一级寻找合格祖先。
+        const curSkinOrder = this._skinOrderThisFrame || this.layer.getSkinLayers().map(layer => layer.getId()).join(',');
         let parentTile = null;
         for (let diff = 1; diff <= 4; diff++) {
             const pz = z - diff;
@@ -833,7 +1408,9 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
             // 父级必须已合成有效 skin（skinHasContent === true）；errored
             //（loadTime === 0）父级不可作为合成来源，避免混入空白/失真区域。
             if (parentImage && parentImage.skin && parentImage.skinHasContent === true &&
-                parentImage.loadTime !== 0 && checkIfFBO(parentImage.skin)) {
+                parentImage.loadTime !== 0 && checkIfFBO(parentImage.skin) &&
+                !parentImage._skinOrderStale &&
+                (!parentImage.skinOrder || parentImage.skinOrder === curSkinOrder)) {
                 parentTile = tile;
                 break;
             }
@@ -1316,10 +1893,8 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
         const skinImages = image.skinImages;
         const layerIds = skinImages && Object.keys(skinImages);
         if (layerIds && layerIds.length) {
-            let refKey = tileInfo.id;
-            if (image.temp) {
-                refKey += '-temp';
-            }
+            // 【§21】与 prepare 登记保持一致：优先读 image._skinRefKey
+            let refKey = image._skinRefKey || (image.temp ? tileInfo.id + '-temp' : tileInfo.id);
             for (let i = 0; i < layerIds.length; i++) {
                 const layerSkinImages = skinImages[layerIds[i]];
                 if (!layerSkinImages) {
@@ -1867,12 +2442,16 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
                 }
             }
         });
-        this._skinImageCache.forEach(cached => {
-            const { layer } = cached;
-            if (staleSkinLayers.includes(layer)) {
-                this._deleteSkinImage(cached);
-            }
-        });
+        // 【§23】_skinImageCache 惰性初始化：地形刚创建尚未绘制任何瓦片时
+        // 该 Map 可能不存在，直接 forEach 会抛 TypeError。
+        if (this._skinImageCache) {
+            this._skinImageCache.forEach(cached => {
+                const { layer } = cached;
+                if (staleSkinLayers.includes(layer)) {
+                    this._deleteSkinImage(cached);
+                }
+            });
+        }
     }
 }
 

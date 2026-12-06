@@ -60,6 +60,8 @@ uniform float layerOpacity;
 varying vec2 vNormal;
 varying vec2 vWidth;
 varying float vGammaScale;
+//亚像素稀释系数：挤出量被放大到最小可见宽度时，片元侧等比降低透明度
+varying float vDiluteScale;
 #ifndef ENABLE_TILE_STENCIL
     varying vec2 vPosition;
 #endif
@@ -244,7 +246,7 @@ void main() {
         gl_FragColor.rgb /= max(gl_FragColor.a, 1.0 / 255.0);
     }
 
-    gl_FragColor *= perspectiveAlpha;
+    gl_FragColor *= perspectiveAlpha * vDiluteScale;
 
     gl_FragColor = highlight_blendColor(gl_FragColor);
     if (fogFactor > 0.0) {

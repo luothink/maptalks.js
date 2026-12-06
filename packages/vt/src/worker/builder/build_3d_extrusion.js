@@ -173,7 +173,8 @@ export default function (features, dataConfig, extent, uvOrigin, textureSize, re
         data.buffers.push(fnTypes.aOpacity.buffer);
     }
     data.buffers.push(data.data.data.aPosition.buffer);
-    data.data.pickingIdIndiceMap = PackUtil.generatePickingIndiceIndex(data.data.data.aPickingId, data.data.indices);
+    // 【§19-B2】pickingIdIndiceMap 改由主线程首次 highlight 时懒建（Painter._highlightMesh），
+    // 不再随消息回传，省去 Map + Σindices 元素的结构化克隆。
     return data;
 }
 

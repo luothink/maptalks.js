@@ -177,6 +177,38 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                 this.tileCache.setMaxMemory(GlobalConfig.maxTileCacheMemoryMB * 1024 * 1024);
             }
             this._tileCacheBaseMax = this.tileCache.max;
+            // P1: pin the zoom-out parent pyramid in the tile cache.
+            // Cached tiles whose zoom is BELOW the current tile zoom are the
+            // parents needed when the user zooms out. Without protection, a
+            // zoom-in burst floods the LRU with high-zoom tiles and evicts
+            // these parents, so the next zoom-out has to re-fetch them over
+            // the network (for VT: re-fetch + re-parse → visible gaps at the
+            // moment of zoom-out). Pinned entries are capped at 20% of cache
+            // slots (min 8, max 32) and memory-budget eviction still applies.
+            // P1：把缩小时需要的父级金字塔 pin 在瓦片缓存里。
+            // 缓存中 zoom 低于当前 tileZoom 的瓦片正是用户缩小时需要的父级；
+            // 若无保护，zoom-in 洪峰会用高 zoom 瓦片灌满 LRU 并把它们驱逐，
+            // 下一次缩小时父级要重新走网络（VT 还要重新解析）→ 缩小瞬间缺块。
+            // pin 上限为缓存槽位的 20%（min 8 / max 32），
+            // 内存预算驱逐仍然生效。
+            if (GlobalConfig.zoomOutParentPin !== false) {
+                this.tileCache.setPinCheck((tile: Tile) => {
+                    const info = tile && tile.info;
+                    const z = info && info.z;
+                    const curZ = this._tileZoom;
+                    return typeof z === 'number' && typeof curZ === 'number' && z < curZ;
+                }, Math.min(32, Math.max(8, Math.floor(this.tileCache.max * 0.2))));
+            }
+            // 【§29】条数驱逐最小年龄保护：高 zoom 稳态（z17/pitch55）下每帧
+            // ~115 次 add 触达超出有效槽位（max - pinned），同帧插入的父级/当前
+            // 瓦片在帧末被 shrink 挤出 → 下一帧 cache miss → 网络重载 +
+            // createImageBitmap 解码洪峰（真机 190 次/秒 loadTile、FPS 12）。
+            // minAge 让"刚插入 <1200ms"的条目豁免条数驱逐（内存预算驱逐不受
+            // 保护），驱逐目标转向较老条目；全员年轻回退旧行为防死锁。
+            // 详见 GlobalConfig.tileCacheEvictMinAge / tileCacheEvictMinAgeMs。
+            if (GlobalConfig.tileCacheEvictMinAge !== false) {
+                this.tileCache.setEvictMinAge(GlobalConfig.tileCacheEvictMinAgeMs || 1200);
+            }
             if (Browser.decodeImageInWorker && this.layer.options['decodeImageInWorker'] && (this.layer.options['renderer'] === 'gl' || !Browser.safari && !Browser.iosWeixin)) {
                 this._tileImageWorkerConn = new TileWorkerConnection();
             }
@@ -335,6 +367,20 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
         }
 
         //@internal
+        /**
+         * §24 背景瓦片最大层级差：图层 option 优先，其次 GlobalConfig。
+         * 0 = 不限制（旧行为）。用于收敛 cascadeTiles 的整条祖先链与
+         * zoom 快照 stale 瓦片，避免放大时低层级注记瓦片被拉伸数十倍。
+         */
+        _getMaxBackgroundZoomGap(): number {
+            const layerGap = this.layer.options['maxBackgroundTileZoomGap'];
+            if (typeof layerGap === 'number' && layerGap > 0) {
+                return layerGap;
+            }
+            const globalGap = GlobalConfig.maxBackgroundTileZoomGap;
+            return typeof globalGap === 'number' && globalGap > 0 ? globalGap : 0;
+        }
+
         _getTilesInCurrentFrame() {
             const map = this.getMap();
             this.map = map;
@@ -358,6 +404,11 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             const count = tileGrids.reduce((acc, curr) => acc + (curr && curr.tiles && curr.tiles.length || 0), 0);
             const nowTs = now();
             const baseMax = this._tileCacheBaseMax || this.tileCache.max;
+            // 【§29】pinned 条数（zoom-out 父级金字塔占用的保护槽位）。
+            // 动态扩容与 idle 收缩都要把它计入需求，否则高 zoom 稳态下
+            // pinned 25 + 视口工作集 > max 时仍会发生同帧驱逐churn。
+            const pinnedCount = this.tileCache._pinned ? this.tileCache._pinned.size : 0;
+            const accountPins = GlobalConfig.dynamicCacheAccountPins !== false;
             if (map && map.isInteracting && map.isInteracting()) {
                 this._dynamicCacheLastInteracting = nowTs;
             } else if (this.layer.options['dynamicCache'] !== false && this.tileCache.max > baseMax) {
@@ -365,7 +416,17 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                 const lastExpand = this._dynamicCacheLastExpand || 0;
                 const idleTime = nowTs - Math.max(lastInteracting, lastExpand);
                 if (idleTime > 5000) {
-                    this.tileCache.setMaxSize(baseMax);
+                    // 【§29】收缩目标不低于 pinned + 少量余量：pinned 无法被
+                    // 驱逐（pinCheck 保护），若收缩目标低于 pinned 数，缓存会
+                    // 立即超限并在下一次 add 重新扩容，形成 expand/shrink 抖动。
+                    let shrinkTarget = baseMax;
+                    if (accountPins && pinnedCount > 0) {
+                        const minFeasible = pinnedCount + Math.max(8, Math.ceil(baseMax / 8));
+                        if (minFeasible > shrinkTarget) {
+                            shrinkTarget = minFeasible;
+                        }
+                    }
+                    this.tileCache.setMaxSize(shrinkTarget);
                 }
             }
             if (this.layer.options['dynamicCache'] !== false && count >= (this.tileCache.max / 2)) {
@@ -374,11 +435,16 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                 // 中缩放级别（12-14）：视口瓦片数开始指数增长，2.0x 缓冲。
                 // 高缩放级别（15+）：视口需要 50-120 个瓦片，2.5x 避免频繁驱逐。
                 // 扩容后静置 5s 会回落到 baseMax，不会长期推高峰值。
+                // 【§29】headroom 计入 pinned 槽位：视口 count 之外还要容纳
+                // 级联父级（pitch>0 时数十个）与 pinned 金字塔，原公式
+                // count + baseMax/4 在 z17/pitch55 实测 120 < max(128) 永不
+                // 扩容，是同帧驱逐churn的另一半根因。
                 const currentZoom = map && map.getZoom && map.getZoom() || 0;
                 const capMultiplier = currentZoom >= 15 ? 2.5 : (currentZoom >= 12 ? 2.0 : 1.5);
                 const maxCap = Math.max(baseMax, Math.ceil(baseMax * capMultiplier));
                 const headroom = Math.max(8, Math.ceil(baseMax / 4));
-                const expectedMax = Math.min(count + headroom, maxCap);
+                const pinHeadroom = accountPins ? pinnedCount : 0;
+                const expectedMax = Math.min(count + headroom + pinHeadroom, maxCap);
                 if (expectedMax > this.tileCache.max) {
                     this.tileCache.setMaxSize(expectedMax);
                     this._dynamicCacheLastExpand = nowTs;
@@ -419,7 +485,17 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             for (let i = 0; i < l; i++) {
                 const tileGrid = tileGrids[i];
                 const gridTiles = tileGrid['tiles'];
-                const parents = tileGrid['parents'] || EMPTY_ARRAY;
+                const rawParents = tileGrid['parents'] || EMPTY_ARRAY;
+                // §24 对标 mapbox：只保留与当前层级相近的已加载祖先用于背景/交叉淡入，
+                // 更深祖先（_coveredTiles 语义）不再作为独立 mesh 绘制。
+                // 真机基线 z12→18.6 时 cascadeTiles 会生成 z5..z17 的整条链，
+                // z12 注记瓦片被放大 2^6 倍变成巨幅模糊字。
+                const maxBgGap = this._getMaxBackgroundZoomGap();
+                const parents = maxBgGap > 0 && rawParents.length ?
+                    rawParents.filter(p => {
+                        const z = p && p.z;
+                        return !isNumber(z) || this._tileZoom - z <= maxBgGap;
+                    }) : rawParents;
                 // Always prioritize current-level tiles over parent fallback tiles.
                 // Loads center viewport tiles first; parent tiles are only used
                 // when already available or after current tiles have been requested.
@@ -942,6 +1018,18 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                                 continue;
                             }
                         }
+                        // §24 栅格/注记层：zoom 快照 stale 瓦片（真机基线为 z12）
+                        // 在 z18 视口下会被拉伸 2^6 倍铺满全屏。允许图层通过
+                        // maxBackgroundTileZoomGap 限制层级差；注记层是透明瓦片，
+                        // 跳过旧注记只产生短暂透明空洞，不会有白块。
+                        const maxBgGap = this._getMaxBackgroundZoomGap();
+                        if (maxBgGap > 0 && staleTile.info) {
+                            const staleZ = staleTile.info.z;
+                            if (isNumber(staleZ) && isNumber(targetZoom) &&
+                                Math.abs(staleZ - targetZoom) > maxBgGap) {
+                                continue;
+                            }
+                        }
                         if (this.isValidCachedTile(staleTile)) {
                             staleTiles.push(staleTile);
                         }
@@ -1318,26 +1406,29 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             const context = { tiles, parentTiles: this._parentTiles, childTiles: this._childTiles, parentContext };
             this.onDrawTileStart(context, parentContext);
 
-            // During zoom and the subsequent background settle,
-            // suppress ALL per-tile fade-animation so that loaded tiles appear
-            // at full opacity instantly. Per-tile fade-in (getTileFadingOpacity)
-            // over a fading background produces double-blend flicker: new tiles
-            // ramp 0→1 while background ramps 0.72→0.18, causing visible pulsing.
-            // 缩放及随后的背景 settle 期间，
-            // 抑制所有逐瓦片的淡入动画，让已加载瓦片立即以全不透明显示。
-            // 在正在淡出的背景之上再做逐瓦片淡入（getTileFadingOpacity）
-            // 会产生双重混合闪烁：新瓦片 0→1 爬坡的同时背景 0.72→0.18 下降，
-            // 造成可见的脉动。
-            const isZoomingOrSettling = !!(map && (map.isZooming && map.isZooming() ||
-                this._backgroundSettleUntil ||
-                this._bgFadeOutStart != null || this._bgFadeInStart != null));
+            // §24 对标 mapbox raster-fade-duration：
+            // 旧实现在"缩放中 + 背景 settle"期间把 layer.options.fadeAnimation
+            // 强制置 false，新瓦片瞬间全不透明上屏，放大时没有过渡。
+            // 现在只有 settle 期（背景层 alpha 正在衰减）保持抑制以避免双重混合；
+            // 缩放进行中允许逐瓦片淡入，由 GL 渲染器用父级纹理做片元级 mix
+            // （mesh 保持不透明，不与背景 alpha 叠加）。
+            // GlobalConfig.tileFadeOnZoom === false 时完全回退旧行为。
+            const isZooming = !!(map && map.isZooming && map.isZooming());
+            const isSettling = !!(this._backgroundSettleUntil ||
+                this._bgFadeOutStart != null || this._bgFadeInStart != null);
+            const isZoomingOrSettling = isZooming || isSettling;
             // Expose the zoom/settle state to the GL renderer so updateFilter can keep
             // a stable mipmap-linear filter during the transition.
             // 将缩放/settle 状态暴露给 GL 渲染器，使 updateFilter 在过渡期间
             // 保持稳定的 mipmap-linear 过滤器。
             this._isZoomingOrSettling = isZoomingOrSettling;
-            const originalFadeAnimation = isZoomingOrSettling ? this.layer.options['fadeAnimation'] : undefined;
-            if (isZoomingOrSettling) {
+            const fadeOnZoom = GlobalConfig.tileFadeOnZoom !== false;
+            const suppressFadeAnimation = isSettling || (isZooming && !fadeOnZoom);
+            // 抑制期间 getTileFadingOpacity 只返回 1，不把 tileImage 永久标记为
+            // fadeAnimationFinished，抑制结束后仍可继续淡入。
+            this._suppressFadeAnimation = suppressFadeAnimation;
+            const originalFadeAnimation = suppressFadeAnimation ? this.layer.options['fadeAnimation'] : undefined;
+            if (suppressFadeAnimation) {
                 this.layer.options['fadeAnimation'] = false;
             }
 
@@ -1372,9 +1463,10 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             delete this._progressiveCurrentOpacity;
             delete this.drawingCurrentTiles;
 
-            if (isZoomingOrSettling) {
+            if (suppressFadeAnimation) {
                 this.layer.options['fadeAnimation'] = originalFadeAnimation;
             }
+            delete this._suppressFadeAnimation;
             delete this._isZoomingOrSettling;
 
             // placeholders.forEach(t => this._drawTile(t.info, t.image, parentContext));
@@ -1654,6 +1746,17 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             }
             if (!tileImage) return;
             if (tileImage instanceof Image) {
+                // 【P0-4】幂等保护：同一 Image 实例的重复 abort 直接跳过。
+                // 每次 loadTile 都会 new Image()（实例不复用），该标志不会
+                // 污染后续新请求；而 retireTiles 每帧可能对同一实例重复
+                // abort，重复执行 onload/onerror 置空 + src 重置 +
+                // removeTileLoading（内含 setToRedraw）均为纯开销。
+                // 跳过时也可安全略过下方 loadTileBitmap 的 abortTile 命令
+                // （同一实例的上一次调用已完整执行过全部清理）。
+                if ((tileImage as any).__tileAborted) {
+                    return;
+                }
+                (tileImage as any).__tileAborted = true;
                 tileImage.onload = falseFn;
                 tileImage.onerror = falseFn;
                 tileImage.src = emptyImageUrl;
@@ -1778,6 +1881,12 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             const consumeCeiling = Math.max(32, (GlobalConfig.maxTilesPerFrame || 32) * 2);
             const limit = baseLimit > 0 ? Math.min(baseLimit, consumeCeiling) : baseLimit;
             const queue = this._tileQueue;
+            // §24 帧时间预算（对标 mapbox pauseable_placement 的 2ms 预算）：
+            // 放大瞬间 2 张栅格图层可在数帧内到达 100+ 瓦片，仅按条数截断
+            // 仍会把 createImageBitmap / texImage2D / mesh 创建压进同一帧。
+            // 超过预算即把剩余瓦片留到下一帧，setToRedraw 续跑。
+            const consumeTimeBudget = GlobalConfig.maxTileConsumeTimePerFrame;
+            const consumeDeadline = consumeTimeBudget > 0 ? now() + consumeTimeBudget : 0;
 
             // P0: Sort queue for consumption priority.
             // When zooming OUT, the viewport EXPANDS — edge tiles are newly visible and
@@ -1867,6 +1976,11 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
 
             /* eslint-disable no-unmodified-loop-condition */
             while (queue.length && (limit <= 0 || count < limit)) {
+                // 至少消费 1 个瓦片，保证每帧都有进展（不会因单个瓦片
+                // 超过预算而让队列永久停滞）。
+                if (consumeDeadline && count > 0 && now() >= consumeDeadline) {
+                    break;
+                }
                 const { tileData, tileInfo } = queue.shift();
                 if (!this._tileQueueIds.has(tileInfo.id)) {
                     // Tile was aborted after queueing: release its decoded bitmap immediately
@@ -1887,6 +2001,11 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                 count++;
             }
             /* eslint-enable no-unmodified-loop-condition */
+            // 队列仍有剩余（受条数或时间预算截断）：下一帧继续消费，
+            // 不依赖新的 tileload 事件触发重绘。
+            if (queue.length) {
+                this.setToRedraw();
+            }
         }
 
         //@internal
@@ -2057,8 +2176,26 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             // During zoom-out, lower-zoom parent tiles are frequently evicted from
             // the LRU cache during zoom-in. Search the zoom snapshot as an additional
             // source to find fallback tiles that can fill coverage gaps.
-            if (!tile && this._zoomSnapshotTiles && this._zoomTransitionDirection === -1) {
-                tile = this._zoomSnapshotTiles[tileId];
+            // P3 bugfix: _zoomSnapshotTiles is a Tile[] ARRAY but was previously
+            // indexed with a string tileId (_zoomSnapshotTiles[tileId]) — array
+            // indexing with a non-numeric string key is always undefined, so this
+            // zoom-out snapshot fallback silently never matched. Linear-scan by
+            // info.id instead (same pattern as the _stableZoomFrameTiles check
+            // above in _isTileInZoomSnapshot); array length is bounded (~dozens).
+            // P3 修复：_zoomSnapshotTiles 是 Tile[] 数组，此前却用字符串 tileId
+            // 做数组下标（_zoomSnapshotTiles[tileId]）——非数字字符串下标恒为
+            // undefined，导致缩小时的 snapshot 兜底静默失效。改为按 info.id
+            // 线性扫描（与上方 _isTileInZoomSnapshot 对 _stableZoomFrameTiles
+            // 的扫描同模式）；数组长度有界（几十个）。
+            if (!tile && this._zoomSnapshotTiles && this._zoomSnapshotTiles.length && this._zoomTransitionDirection === -1) {
+                const snapshotTiles = this._zoomSnapshotTiles;
+                for (let i = 0; i < snapshotTiles.length; i++) {
+                    const snapshotTile = snapshotTiles[i];
+                    if (snapshotTile && snapshotTile.info && snapshotTile.info.id === tileId) {
+                        tile = snapshotTile;
+                        break;
+                    }
+                }
             }
             if (tile && this.isValidCachedTile(tile)) {
                 tile.current = true;
@@ -2248,7 +2385,13 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                 return null;
             }
             const minZoom = layer.getMinZoom();
-            const zoomDiff: number = targetDiff || info.z - minZoom;
+            // §24 交叉淡入/父级 underlay 同样只查最近 N 级祖先，避免把
+            // 低层级注记纹理放大数十倍贴进新瓦片 quad。
+            const maxBgGap = this._getMaxBackgroundZoomGap();
+            let zoomDiff: number = targetDiff || info.z - minZoom;
+            if (maxBgGap > 0) {
+                zoomDiff = Math.min(zoomDiff, maxBgGap);
+            }
             if (layer._isPyramidMode()) {
                 const endZoom = info.z - zoomDiff;
                 for (let z = info.z - 1; z >= endZoom; z--) {
@@ -2626,9 +2769,20 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             if (!tileImage.loadTime || (tileImage as any).fadeAnimationFinished) {
                 return 1;
             }
+            // §24 settle / 旧行为抑制期间返回不透明。§25：抑制期一旦把瓦片
+            // 画成不透明，就必须永久收敛为淡入完成——否则抑制结束后
+            // （isSettling 由 true→false）`now() - loadTime` 仍可能小于
+            // fadeDuration，alpha 会从 1 掉回 rawFadeProgress（真机 A/B 抓到
+            // op 1→0 / 1→0.828 的黑闪）。这与 mapbox 单调 u_fade_t 一致：
+            // 淡入进度只增不减，不因过渡态边界回退。
+            // tileFadeMonotonic === false 时回退 §24 行为（不标 finished）。
+            if (this._suppressFadeAnimation) {
+                if (GlobalConfig.tileFadeMonotonic !== false) {
+                    (tileImage as any).fadeAnimationFinished = true;
+                }
+                return 1;
+            }
             if (!this.layer.options['fadeAnimation']) {
-                // 缩放/settle 会临时关闭逐瓦片淡入；已按不透明上屏的瓦片之后不能
-                // 再退回半透明，否则缩放结束会产生"闪一下又变淡"的反向跳变。
                 (tileImage as any).fadeAnimationFinished = true;
                 return 1;
             }
@@ -2768,6 +2922,16 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                 }
                 if (preserveNonCurrentOnZoomOut && !tile.current) {
                     // 缩小过程中保留已发出的加载请求，避免 abort 后重发造成延迟。
+                    continue;
+                }
+                if (!force && GlobalConfig.terrainSkinChurnFix !== false && tile.info && tile.info['skinY'] !== undefined) {
+                    // 【P0-4】terrain skin 按需请求：由 TerrainLayerRenderer
+                    // ._prepareChildTerrainSkin 注入的蒙皮瓦片（skinY 标记），
+                    // 其生命周期由 terrain 侧自管（该渲染器有自己的
+                    // abortTileLoading override 处理 parentRequests）。
+                    // 蒙皮层自身每帧 retireTiles 会把这些"非 current"请求
+                    // abort 掉 → _prepareChildTerrainSkin 下帧重发 → 真实
+                    // 网络请求被反复取消/重发（真机 ~9s 实测 10 万+ 次 abort）。
                     continue;
                 }
                 if (force || !tile.current) {

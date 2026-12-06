@@ -308,7 +308,17 @@ export default class TerrainLayer extends MaskLayerMixin(maptalks.TileLayer) {
     }
 
     getSkinLayers() {
-        return (this._skinLayers || EMPTY_ARRAY).filter(layer => layer && !!layer.options['awareOfTerrain']);
+        // 【§24 业务裁剪】隐藏/关闭的图层不参与地形蒙皮渲染：只有当前可见
+        //（options.visible 且 opacity>0 且在 zoom 范围内）的图层才进入 skin
+        // 集合。聚合点过滤后，skinCount、逐层蒙皮准备/合成循环、
+        // _needRefreshTerrainSkins、_isSkinReady、skinOrder 全部自动排除
+        // 隐藏层——显隐切换即增删蒙皮参与者，开启后才进行渲染。
+        // Hidden/closed layers must not participate in terrain skin rendering:
+        // only currently visible layers (options.visible, opacity > 0, within
+        // zoom range) join the skin set. Filtering here cascades to skinCount,
+        // per-layer prepare/composite loops, refresh checks and skinOrder.
+        return (this._skinLayers || EMPTY_ARRAY).filter(layer =>
+            layer && !!layer.options['awareOfTerrain'] && layer.isVisible());
     }
 
     getSkinCount() {

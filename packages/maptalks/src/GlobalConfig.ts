@@ -147,12 +147,17 @@ const PLATFORM_PRESETS: Record<PlatformTierName, PlatformPreset> = {
         preloadMarginTiles: 2,
         texturePoolSize: 128,
         maxTileCacheMemoryMB: 512,
-        panLoadLimitMultiplier: 3.0,
+        panLoadLimitMultiplier: 2.0,
+        // P2-1: pan 并发限流。desktop-perf 原为 3.0 → 28×3.0=84 并发，
+        // 单瓦片 4-8MB 的大 VT 场景下并发过猛互相抢带宽，慢瓦片更慢；
+        // 降到 2.0（56 并发）减少带宽互抢。zoom 期间本就不受此倍率影响
+        // （_getLoadLimit 对 zooming 分支以 maxConcurrent 封顶）。
         zoomOutLoadLimitMultiplier: 3.0,
         zoomOutTilesPerFrameMultiplier: 3,
     },
     'desktop-mid': {
-        workerCount: 2,
+        // 0 = 引擎默认策略：按 hardwareConcurrency 自动扩容（见 WorkerPool.getDefaultWorkerCount）
+        workerCount: 0,
         maxTilesPerFrame: 20,
         maxTileParsePerFrame: 20,
         maxTileParseTimePerFrame: 12,
@@ -258,6 +263,10 @@ const GlobalConfig = {
     idleForceTimeThreshold: 48,
     //worker 数量, 0 表示使用引擎默认策略
     workerCount: (getGlobalThis().MAPTALKS_WORKER_COUNT as number) || (__preset.workerCount as number),
+    // 引擎默认 worker 数是否按 navigator.hardwareConcurrency 自动扩容（clamp 2-6，
+    // 取核数一半）。设为 false 回退到历史固定 2 个的策略。显式 MAPTALKS_WORKER_COUNT
+    // 或 preset workerCount > 0 时本开关无效（显式值优先）。
+    workerCountAutoScale: true,
     //每个Worker Message中封装的task message数量
     messagePostRatioPerWorker: 0.3,
     //当前运行环境的最大FPS,用户可以手动配置，否则将自动检测并赋值,为地图锁帧渲染准备
@@ -353,6 +362,73 @@ const GlobalConfig = {
     maxTileParseTimePerFrame: (__preset.maxTileParseTimePerFrame as number) || 16,
 
     /**
+     * Whether to build painter-feature wrappers lazily for vector tile layers
+     * (parse-downshift phase 1).
+     * When enabled (default), the main-thread slot parse stage only registers
+     * O(slots) references per tile; the per-feature `{feature, symbol}` wrapper
+     * construction (proxyFea copy + Proxy creation + string interning) is
+     * deferred to the first real access (pick / colorSymbol / fn-type paths).
+     * Plain fill/line/extrusion painting never triggers construction, so
+     * main-thread parse drops from O(features) to O(slots).
+     * Set to false to fall back to eager convertToPainterFeatures.
+     *
+     * 矢量瓦片图层是否惰性构建 painter feature 包装对象（解析下沉·阶段一）。
+     * 开启（默认）时，主线程 slot 解析阶段仅按 slot 登记引用（O(slot)），
+     * 逐要素的 {feature, symbol} 包装构建（proxyFea 复制 + Proxy 创建 +
+     * 字符串驻留）推迟到首次真正访问时（pick / colorSymbol / fn-type）按需
+     * 执行并缓存。普通 fill/line/extrusion 绘制不触发构建，
+     * 主线程解析从 O(要素) 降为 O(slot)。设为 false 回退旧的立即构建行为。
+     */
+    lazyPainterFeatures: true,
+
+    /**
+     * Whether to invalidate a terrain tile's renderedZoom when its terrain-skin
+     * tiles are rebuilt (P0-3a). When enabled (default), a newly arrived crisp
+     * skin tile triggers an FBO recomposition in the same frame, replacing the
+     * stretched parent-underlay placeholder; renderedZoom is restored right
+     * after the recomposition, so no repeated redraw loop occurs.
+     * Set to false to restore the old behaviour (placeholder stays until the
+     * next zoom), for A/B comparison.
+     *
+     * 地形蒙皮瓦片重建时是否失效 renderedZoom（P0-3a）。开启（默认）后，
+     * 新到手的清晰蒙皮瓦片会在同帧触发 FBO 重合成，替换父级回退的拉伸占位；
+     * 重合成结束后 renderedZoom 立即恢复，不会形成重复重绘循环。
+     * 设为 false 回退旧行为（占位内容一直保留到下一次缩放），用于 A/B 对比。
+     */
+    terrainSkinRefreshOnTileArrival: true,
+
+    /**
+     * Whether to suppress the terrain-skin abort/reload churn (P0-4).
+     * When enabled (default), retireTiles preserves skinY-marked on-demand
+     * skin requests (their lifecycle is owned by TerrainLayerRenderer) and
+     * _prepareChildTerrainSkin memoizes findParentTile. Set to false to
+     * restore the old behaviour (per-frame abort + long parent chain) for
+     * A/B comparison.
+     *
+     * 是否抑制地形蒙皮的 abort/reload 抖动（P0-4）。开启（默认）时，
+     * retireTiles 保留 skinY 标记的按需蒙皮请求（其生命周期由
+     * TerrainLayerRenderer 自管），且 _prepareChildTerrainSkin 对
+     * findParentTile 做记忆化。设为 false 回退旧行为（逐帧 abort +
+     * 长父级链查找），用于 A/B 对比。
+     */
+    terrainSkinChurnFix: true,
+
+    /**
+     * P2-2: run createMartiniData for terrain parent-fallback tiles
+     * (_createTerrainFromParent) in the terrain worker instead of the main
+     * thread. maxAvailableZoom-capped terrain tiles are re-triangulated from
+     * their parent; with the sync path each one of them blocks the frame.
+     * When false (or worker unavailable/fails), falls back to the original
+     * main-thread synchronous martini.
+     *
+     * P2-2：地形父级回退瓦片（_createTerrainFromParent）的 createMartiniData
+     * 下沉到 terrain worker，不再阻塞主线程。maxAvailableZoom 截断的地形瓦片
+     * 都要从父级重切三角网，同步路径下每一块都会卡帧。
+     * 设为 false（或 worker 不可用/失败）回退主线程同步执行。
+     */
+    terrainParentMartiniInWorker: true,
+
+    /**
      * Whether to use memory-budget-based cache eviction.
      * When enabled, tiles are evicted when total estimated memory exceeds
      * maxTileCacheMemoryMB, not just when tile count exceeds maxCacheSize.
@@ -362,6 +438,92 @@ const GlobalConfig = {
      * 而不仅仅在瓦片数量超过 maxCacheSize 时。
      */
     memoryBudgetEviction: true,
+
+    /**
+     * Pin the zoom-out parent pyramid in the tile cache: cached tiles with
+     * zoom below the current tile zoom are protected from LRU eviction (up
+     * to 20% of cache slots, min 8 / max 32), so a zoom-in burst no longer
+     * evicts the parents needed for the next zoom-out. Set to false to
+     * restore plain LRU behavior.
+     *
+     * 在瓦片缓存中保留缩小时需要的父级金字塔：zoom 低于当前 tileZoom 的
+     * 缓存瓦片受 LRU 驱逐保护（上限为缓存槽位的 20%，min 8 / max 32），
+     * zoom-in 洪峰不再把下一次缩小所需的父级瓦片挤出缓存。
+     * 设为 false 可恢复纯 LRU 行为。
+     */
+    zoomOutParentPin: true,
+
+    /**
+     * Calibrate the vector tile memory accounting after geometry build.
+     *
+     * The parse-time `_memSize` snapshot charges 512/768 bytes per feature
+     * wrapper, but after geometry creation the parsed features are released
+     * (features emptied, slots replaced with placeholders), and the actual
+     * steady-state retention is far smaller (measured 3-9x lower on real
+     * data). This causes the per-layer tileCache LRU (default 128MB) to hit
+     * its memory budget with ~3x fewer tiles than it could actually hold,
+     * leading to premature eviction and repeated network/decode round-trips.
+     *
+     * When true (default), after a tile's geometry is built the renderer
+     * recomputes `_memSize` with a steady-state estimator (wire bytes +
+     * per-tile mesh attribute buffers) and refreshes the tileCache
+     * accounting. Set to false to keep the conservative parse-time estimate.
+     *
+     * 几何构建完成后校准矢量瓦片的内存记账。解析期 `_memSize` 快照按每要素
+     * 包装 512/768 字节保守估算，但 geometry 化后原始要素会被释放（features
+     * 清空、slot 替换为占位符），稳态真实驻留远小于快照（实测 3-9 倍）。
+     * 这导致每层 128MB 的 LRU 内存预算被虚高记账提前耗尽，瓦片过早驱逐、
+     * 反复请求/解码。为 true（默认）时，瓦片几何构建完成后以稳态公式
+     * （wire 字节 + 瓦片自有 mesh 属性缓冲）重算 `_memSize` 并刷新 tileCache
+     * 入账；设为 false 保留保守的解析期估算。
+     */
+    vtMemorySizeCalibration: true,
+
+    /**
+     * 【B1（第十二轮）】Columnar compactStore encoding for VectorTileLayer
+     * features:true mode.
+     *
+     * When true (default), the worker encodes the per-tile compactStore as
+     * columnar typed arrays (dictionary-coded value columns) and transfers
+     * their ArrayBuffers through the data.buffers channel, eliminating the
+     * structured-clone cost of per-feature row arrays in Actor.receive.
+     * Set to false to fall back to the legacy row-array compactStore.
+     * Worker cannot read runtime GlobalConfig, so VectorTileLayer snapshots
+     * this value into layer options at construction time and passes it to
+     * the worker via addLayer params.
+     *
+     * VectorTileLayer features:true 模式下 compactStore 的列式编码开关。
+     * 为 true（默认）时 worker 将每瓦片 compactStore 编码为列式 typed array
+     * （字典码列），经 data.buffers 通道 transfer 回主线程，消除 Actor.receive
+     * 中逐行数组的结构化克隆开销。设为 false 回退旧行式 store。worker 无法读取
+     * 主线程运行时 GlobalConfig，VectorTileLayer 在构造时把该值快照进图层选项，
+     * 随 addLayer 参数下发。
+     */
+    columnarCompactStore: true,
+
+    /**
+     * 【§20.4（第十二轮后半段）】Binary geometry transfer for
+     * VectorTileLayer features:false mode.
+     *
+     * When true (default), the worker encodes the MVT geometry of the
+     * returned feature copies as columnar typed arrays and transfers
+     * their ArrayBuffers, while deleting the enumerable geometry /
+     * _geometry properties that would otherwise be structured-cloned
+     * (tens of thousands of point objects per tile). The main thread
+     * installs a lazy getter on each feature that reconstructs the MVT
+     * point-array only when identify/pick reads feature.geometry, so the
+     * identify API contract is unchanged and the render path stays O(1).
+     * Set to false to keep the legacy geometry objects in the payload.
+     * Like columnarCompactStore, this value is snapshotted into layer
+     * options by VectorTileLayer and passed to the worker via addLayer.
+     *
+     * VectorTileLayer features:false 模式下几何二进制回传开关。为 true（默认）
+     * 时 worker 把回传 feature 副本上的 MVT 几何编码为 typed array 并 transfer，
+     * 删除原本会被结构化克隆的 geometry/_geometry 点对象数组；主线程给每个
+     * feature 挂惰性 getter，仅在 identify/pick 读取几何时按需重建，渲染主流程
+     * 零开销、identify API 契约不变。设为 false 保留旧几何对象回传。
+     */
+    binaryGeometryTransfer: true,
 
     /**
      * Retire tiles immediately after they leave viewport during panning.
@@ -413,13 +575,19 @@ const GlobalConfig = {
      * Pan load limit multiplier: during pan operations, the concurrent tile
      * load limit is multiplied by this factor. Increases its load
      * budget during interaction to minimize visible white gaps.
-     * Increased to 3.0 to reduce blank tiles during zoom-out and pan.
+     * P2-1: lowered from 3.0 to 2.0 — with 4-8MB VT tiles, 84 concurrent
+     * requests (28×3.0) compete for bandwidth and slow every tile down.
+     * 2.0 keeps prefetch aggressiveness while halving contention
+     * (zoom transitions are capped by maxConcurrentTileLoads separately).
      *
      * 平移加载上限倍率：平移操作期间，并发瓦片加载上限乘以该系数。
      * 在交互期间提高加载预算，以尽量减少可见的白缝。
-     * 已增至 3.0，以减少缩小和平移期间的空白瓦片。
+     * P2-1：从 3.0 降到 2.0——单瓦片 4-8MB 的大 VT 场景下，
+     * 84 个并发请求互相抢带宽反而拖慢每一块瓦片；
+     * 2.0 保留预取激进性的同时减半竞争
+     * （缩放过渡的并发由 maxConcurrentTileLoads 单独封顶）。
      */
-    panLoadLimitMultiplier: (__preset.panLoadLimitMultiplier as number) || 3.0,
+    panLoadLimitMultiplier: (__preset.panLoadLimitMultiplier as number) || 2.0,
 
     /**
      * Zoom-out load limit multiplier: during zoom-out operations, the concurrent
@@ -463,5 +631,231 @@ const GlobalConfig = {
      * 默认值：3（maxTilesPerFrame=32 时，缩小期间每帧 288 个瓦片）。
      */
     zoomOutTilesPerFrameMultiplier: (__preset.zoomOutTilesPerFrameMultiplier as number) || 3,
+
+    /**
+     * §22 白块修复：当本帧视锥内存在 terrainMesh 已就绪但 skin FBO 尚无合成
+     * 内容（skinHasContent !== true）的地形瓦片时，TerrainPainter 会跳过这些
+     * 瓦片；若底图同时被 terrainOpacity>=1 的交叉淡变逻辑完全跳过，该区域只会
+     * 露出地图背景（通常为纯白）并随瓦片轮换固化。开启后，地形渲染器每帧计算
+     * _skinIncompleteInFrame 帧级标志，GroupGLLayer 据此以完整不透明度绘制底图
+     * 填充空洞。帧级判定，保持"整帧全画或整帧不画"不变量。
+     * 设为 false 回退旧行为（A/B 用）。
+     */
+    terrainWhiteBlockFix: true,
+
+    /**
+     * §22 CPU 优化：缩放节流帧（terrainSkinRedrawIntervalOnZooming 命中）整帧
+     * 跳过 _renderTerrainMeshSkin 的 FBO 重合成——蒙皮纹理与 skinImages 保持
+     * 上一帧内容，GPU 拉伸采样继续工作；§23 起节流帧无条件整帧跳过（含出现
+     * 新瓦片的帧），新瓦片由 terrainWhiteBlockFix 兜底画底图并在下一个全量帧
+     * 统一合成，保持"整帧全画或整帧不画"不变量（单瓦片级重绘会真机复现
+     * 涂抹/深色多边形撕裂）。缩放结束后立即恢复。
+     * 设为 false 回退逐帧重合成行为（A/B 用）。
+     */
+    terrainSkinFBOThrottle: true,
+
+    /**
+     * §22 skinCache 软上限：_skinImageCache 的最大条目数（0 = 关闭，默认）。
+     * 真机量化已证明该缓存在 §21 refs 修复后收敛且无泄漏（stale=0），
+     * 上限仅作为极端场景的保险丝；命中驱逐时按插入序清理无引用条目。
+     */
+    terrainSkinCacheMaxEntries: 0,
+
+    /**
+     * §23 自适应节流：缩放期间蒙皮重绘节流间隔不再固定（100ms 或
+     * terrainSkinRedrawIntervalOnZooming），而是按 GPU 背压动态延长跳过窗口：
+     * 取 max(配置间隔, 上一帧帧间间隔×1.2, 上轮全量蒙皮重绘 CPU 耗时×1.5)，
+     * 上限 500ms。背景：低帧率下（帧耗时 > 固定间隔）固定节流每帧都"到期"，
+     * 退化成逐帧全量 FBO 重合成（真机量化：z17 放大过渡 3.7fps、
+     * _renderTerrainMeshSkin 145 次/s）；且蒙皮合成瓶颈在 GPU 绘制队列而非
+     * CPU（全轮 CPU 实测仅 5-12ms），帧间间隔是其直接信号。均衡点自动落在
+     * ~50% 占空比，高帧率设备不受影响；缩放结束时仍由 renderedZoom 机制
+     * 渐进收敛（与 mapbox-gl"缩放中不重绘瓦片内容"一致）。
+     * 设为 false 回退固定间隔行为（A/B 用）。
+     */
+    terrainSkinAdaptiveThrottle: true,
+
+    /**
+     * §25 蒙皮图层集合变化同步：显隐/切换管网 VT 层或底图时，
+     * 合成结果已烘焙在地形瓦片的 skin FBO 纹理里；父级/祖先回退瓦片不进入
+     * 常规合成循环，旧 FBO 里仍带着已关闭图层（如管网线）的像素，
+     * 再次缩放时经父级回退或 _getParentTerrainSkinMesh 垫底复用 → 残影。
+     * 开启后：集合变化帧把所有失配缓存瓦片标记 stale，强制"整帧全画"
+     * 重合成并 clear 旧像素；stale 瓦片进入绘制集时同样整帧自愈；
+     * 垫底路径拒绝使用失配/stale 祖先 FBO。保持帧级不变量，
+     * 只在集合变化后的窗口内多若干次全量合成。
+     * 设为 false 回退旧行为（A/B 用）。
+     */
+    terrainSkinLayerChangeSync: true,
+
+    /**
+     * §22 B3：worker 回传 MVT 瓦片数据时将 features[].properties 列式编码
+     * （键名表 + 按键聚类的值列），以 transferable 二进制传输，主线程在
+     * 惰性 getter 中按需重建普通对象。消除结构化克隆对 properties 对象图的
+     * 深拷贝成本（真机量化：245,953 属性键/10 瓦片是回传克隆大头）。
+     * 设为 false 回退普通对象回传（A/B 用）。
+     */
+    columnarFeatureProps: true,
+
+    /**
+     * §22 crossfade 纹理守护：父级瓦片淡入期间其纹理进入纹理池后，
+     * ① 池溢出淘汰时跳过仍被子级 mesh crossfade 引用（_fadeRefCount>0）的
+     * 纹理，防止销毁悬空引用（"reading 'data'" / "setting 'min'"）；
+     * ② Texture2D.setConfig 递增 _gen 代号，子级 mesh 检测到纹理被池回收
+     * 复用（内容被替换）后立即解除引用。
+     * 设为 false 回退无守护行为（A/B 用）。
+     */
+    crossFadeTextureGuard: true,
+
+    /**
+     * §26 开启三维地形后管点(icon)样式不可见修复：
+     * ① terrain skin FBO 内 IconPainter 的 stencil 常开、depth 会写深度，
+     *    而 LinePainter 在蒙皮阶段关闭 stencil 且不写深度，正是「线可见、点消失」
+     *    的分叉；蒙皮阶段对齐 line 的 GL 状态。
+     * ② marker.frag 有 alphaTest/discard，蒙皮阶段若 layerOpacity 被背景瓦片
+     *    淡入因子压低，icon 会被整片丢弃，故蒙皮阶段强制完整不透明度。
+     * 设为 false 完全回退到旧行为（A/B 用）。
+     */
+    terrainSkinIconFix: true,
+
+    /**
+     * §26 兜底：让 markerPitchAlignment:'map' 的 icon 在地形开启时不再只画进
+     * terrain skin FBO（该纹理经地形网格合成后管点可能整体不可见），改为与文字
+     * 一致的 terrainVector 屏幕直绘路径，保证管点样式可见。icon 的 marker.vert
+     * 不消费 aTerrainAltitude，故直绘时跳过地形高程属性过滤。
+     * 设为 false 回到「只进蒙皮」的旧路径（配合 terrainSkinIconFix 做 A/B）。
+     */
+    terrainIconDirect: true,
+
+    /**
+     * §24 对标 mapbox/maplibre 的 raster-fade-duration：
+     * 缩放进行中不再强制关闭逐瓦片淡入（原 _drawTiles 在 isZoomingOrSettling
+     * 期间把 layer.options.fadeAnimation 置 false，新瓦片直接全不透明上屏，
+     * 放大时表现为"啪"地跳变）。开启后新瓦片以 fadeDuration(默认 300ms)
+     * 与其最近已加载父级纹理做片元级 mix(parent, child, progress) 交叉淡入，
+     * 与 mapbox draw_raster 的 u_fade_t 一致；背景层 settle 期仍保持旧抑制。
+     * 无父级纹理可用时本帧按不透明处理，避免旧"前景 alpha 爬坡 + 背景
+     * alpha 衰减"的双重混合闪烁。设为 false 完全回退旧行为（A/B 用）。
+     */
+    tileFadeOnZoom: true,
+
+    /**
+     * §24 瓦片消费帧时间预算（毫秒，对标 mapbox pauseable_placement 的
+     * COLLISION_TIME_BUDGET_MS）：_consumeTileQueue 每帧除 maxTilesPerFrame
+     * 条数上限外，再按实际耗时截断，剩余瓦片留到下一帧并 setToRedraw 续跑。
+     * 放大瞬间 2 张栅格图层可在数帧内到达 190+ 瓦片，逐帧全量消费会把
+     * createImageBitmap / texImage2D / mesh 创建压进同一帧造成 FPS 掉到个位数。
+     * 0 = 关闭（只按条数预算）。
+     */
+    maxTileConsumeTimePerFrame: 4,
+
+    /**
+     * §24 背景瓦片（父级级联 / stale 快照 / childTiles / crossfade 父级）
+     * 相对当前 tileZoom 允许的最大层级差，0 = 不限制（旧行为）。
+     * mapbox 只保留"最近已加载父级"用于交叉淡入，更深祖先用 _coveredTiles
+     * 标记后不单独绘制；maptalks 原先把 cascadeTiles 生成的整条祖先链
+     * （真机 z5..z17，gap 最大 7）全部作为独立 mesh 画出来，放大 12→18.6
+     * 时 z12 注记瓦片被拉伸 2^6 倍变成巨幅模糊字。
+     * 图层可用 options.maxBackgroundTileZoomGap 单独覆盖（注记层建议 1）。
+     */
+    maxBackgroundTileZoomGap: 0,
+
+    /**
+     * §25 淡入会话单调化（对标 mapbox 的单调 `u_fade_t` + `_coveredTiles`
+     * 父子瓦片共存到 fade 结束）：缩放/平移过渡边界（isZoomingOrSettling
+     * 由 true→false）与 suppressFadeAnimation 抑制期结束时，旧实现会让正在
+     * 淡入的瓦片 alpha 从 1 掉回 `rawFadeProgress`（真机 A/B 抓到
+     * op 1→0 / 1→0.001 的黑闪），并逐帧重解析 crossFade 父级导致
+     * `HAS_CROSSFADE` define 在 mix=0.944 甚至 mix=0 时中途被撤销
+     * （父影像↔本级瓦片突变）。开启后：① 抑制期把瓦片永久收敛为淡入完成，
+     * 不再回落；② 淡入会话起始类型跨帧锁定，补偿分支不依赖过渡态而失效；
+     * ③ 会话内固定父级纹理，mix 单调推进到 1 才解除 define，父级被淘汰/
+     * 双 pass 时降级为不透明上屏而非半透明。设为 false 完全回退 §24 行为。
+     */
+    tileFadeMonotonic: true,
+
+    /**
+     * §27 URL-MVT 空瓦片自愈（water-infra-3d-gis 建筑白模中间规则空洞修复）。
+     * 服务对某些层级返回 200 + 0 字节 / 0 要素（实测 z13 恒空、z14 全有数据），
+     * worker 以无参回调回传，主线程原实现 `consumeTile({_empty:true})` 把瓦片
+     * 永久写进 tileCache；基类 `isTileComplete()` 恒为 true，于是该瓦片既不会
+     * 重新请求，也不会让已缓存的更精细子瓦片补位——缩放/平移后中间大片区域
+     * 只剩底图与管线、建筑白模消失，`layer.clear()` 重载后立刻恢复。
+     * 开启后：① 空回传先缓存为带 `_emptyNoData` 标记的占位（阻止每帧重复请求），
+     * 按 url 做 2 次指数退避重新请求，瞬时取消/竞态自愈；② 若重试后仍无数据
+     * （服务端该层级确实没有瓦片，实测 z13 恒 200+0 字节、z14 全部有数据），
+     * 主动构造并加载 z+1 的 4 个子瓦片；③ `_drawTiles` 把占位瓦片替换成这些
+     * 已缓存的子瓦片作为当前瓦片绘制，避免基类 settle 时清空 childTiles 又把
+     * 补位抹掉。占位仍按完整瓦片计，渲染器可以正常 completeRender。
+     * 设为 false 完全回退旧的 `consumeTile({_empty:true})` 行为。
+     */
+    vtEmptyTileHeal: true,
+
+    /**
+     * §27 空瓦片「子瓦片主动补位」子开关。仅在 vtEmptyTileHeal 开启时生效。
+     * 关闭后只保留占位 + 指数退避重试 + 查找已缓存子瓦片，不再发起 z+1 子瓦片请求。
+     */
+    vtEmptyTileChildFallback: true,
+
+    /**
+     * §27 子瓦片补位的最大下钻层级数（相对空瓦片 z）。默认 2：
+     * z+1 为空时再向下找 z+2，避免服务连续多个层级无数据时无限递归放大。
+     */
+    vtEmptyTileChildFallbackMaxDepth: 2,
+
+    /**
+     * 【VT-P1】URL-MVT 瓦片加载的「最少负载溢出」worker 路由。
+     * 默认 true：loadTile 不再固定 (x+y)%N，而是当首选 worker 已有在途
+     * 加载且存在空闲 worker 时溢出到空闲 worker，消除重瓦片（2-3MB MVT）
+     * 在同一 worker 内串行排队造成的父级简化图形长暂留（真机 z14 单片
+     * parse+pack ≈1-3s，4 片路由撞车时末片晚到 1-3s）。
+     * 溢出不改变缓存归属语义：TILE_CACHE 各 worker 独立，溢出 worker
+     * 首次解析的 url 其字节缓存只落在该 worker；features:'id' 模式的
+     * _propertyStores 查询仍走 (x+y)%N 哈希，可能 miss（返回空属性）——
+     * 依赖 features:'id' 属性回源的图层应置 false 回退固定哈希路由。
+     */
+    vtLoadOverflowRouting: true,
+
+    /**
+     * §29 瓦片缓存「驱逐最小年龄」保护（water-infra-3d-gis z17/pitch55
+     * 平移 FPS 12→33 修复的主修复之一）。
+     * 真机量化：z17 pitch55 稳态下当前视口 ~88 瓦片 + 每帧级联父级/子级
+     * 重复触达，TileLayerRendererable 每帧对 tileCache 执行 ~115 次 add
+     * （getAndRemove→add 触达模式），而缓存 max=128、pinned z10 父级 25 个
+     * → 有效自由槽位 103 < 115：同一帧内晚插入的 add 触发 shrink，把该帧
+     * 早期刚重新插入的父级/当前瓦片从 LRU 头驱逐（真机实测每帧 129→128
+     * 驱逐 12+ 次、190 次/秒 loadTile 网络重载 + createImageBitmap 解码洪峰，
+     * 静置期亦不停——同一批 ~20 个瓦片每秒重载 25 次）。
+     * 开启后：add() 的**条数**触发驱逐带最小年龄保护——条目插入后
+     * tileCacheEvictMinAgeMs 毫秒内不允许被条数驱逐（内存预算驱逐不受
+     * 保护，防 OOM 语义不变）。年龄用插桩时间戳（Map 侧表）记录，
+     * _evictOldest 从 LRU 头跳过"太年轻"的条目，把驱逐目标转向较老条目；
+     * 全部条目都太年轻时回退旧行为（避免容量不足时死锁）。
+     * 年龄表随 add/remove/evict 严格同步增删，无泄漏。
+     * 设为 false 完全回退旧驱逐行为（A/B 用）。
+     */
+    tileCacheEvictMinAge: true,
+
+    /**
+     * §29 条数驱逐的最小年龄阈值（毫秒），仅 tileCacheEvictMinAge 开启时生效。
+     * 默认 1200ms：略大于一帧 × 稳态 fps 下限（12fps 帧距 ~83ms × 安全系数），
+     * 覆盖「刚加载/刚触达的瓦片在 1-2 帧内被同帧后续 add 挤出」的窗口。
+     * 内存预算（maxMemory）驱逐不受该年龄保护。
+     */
+    tileCacheEvictMinAgeMs: 1200,
+
+    /**
+     * §29 动态缓存扩容把 pinned 槽位计入需求（water-infra-3d-gis 修复的
+     * 第二半）：§16 zoomOutParentPin 会把 z < tileZoom 的低 zoom 父级金字塔
+     * pin 住（上限 20% 槽位，真机 25 个 z10 瓦片在 z17 稳态下长期占位），
+     * 而 §24 的动态扩容公式 expectedMax = count + headroom 未包含 pinned，
+     * 高 zoom 视口下 expectedMax(≈120) < max(128) 永不扩容，与 minAge
+     * 修复互补地消除同帧驱逐。
+     * 开启后 expectedMax = count + headroom + pinnedCount（仍受 maxCap 封顶）；
+     * 且 5s idle 收缩回 baseMax 前检查 pinned：若 pinned 条数本身已达
+     * baseMax 的 80%，收缩目标改为 pinned + headroom，避免收缩后立即
+     * 重新膨胀（抖动）。设为 false 回退 §24 原公式。
+     */
+    dynamicCacheAccountPins: true,
 };
 export default GlobalConfig;

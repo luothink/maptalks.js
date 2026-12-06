@@ -73,6 +73,7 @@ uniform float layerScale;
 varying vec2 vNormal;
 varying vec2 vWidth;
 varying float vGammaScale;
+varying float vDiluteScale;
 #ifndef ENABLE_TILE_STENCIL
     varying vec2 vPosition;
 #endif
@@ -223,6 +224,29 @@ void main() {
     vec4 localVertex = vec4(position + vec3(dist, 0.0) * tileRatio / resScale, 1.0);
     gl_Position = projViewModelMatrix * positionMatrix * localVertex;
 
+    // line.vertex.glsl 的亚像素稀释（sub-pixel dilute）：
+    // 透视倾斜后，远处线段的挤出量投影到屏幕上的宽度会跌破亚像素，光栅化成断续的虚线。
+    // 此处测量挤出量的实际屏幕像素宽度，小于最小可见宽度时放大挤出量（只缩放xy增量，
+    // 不动z/w，避免高pitch下四边形撕裂），并通过 vDiluteScale 在片元侧等比降低透明度，
+    // 让远线平滑淡出而不是断裂。
+    float diluteScale = 1.0;
+    if (isRenderingTerrain == 0.0 && gl_Position.w > 0.0 && vertex.w > 0.0) {
+        vec2 ndcDelta = gl_Position.xy / gl_Position.w - vertex.xy / vertex.w;
+        vec2 extrudePx = abs(ndcDelta * canvasSize * 0.5);
+        float maxExtrudePx = max(extrudePx.x, extrudePx.y);
+        float minPixel = 1.05;
+        if (myLineWidth >= 1.0 && maxExtrudePx > 0.0001 && maxExtrudePx < minPixel) {
+            // 已远离视口的线不再放大挤出量（避免拉伸出屏幕外的巨大三角形），由透明度淡出
+            float isOut = max(abs(gl_Position.x), abs(gl_Position.y)) / gl_Position.w;
+            diluteScale = mix(maxExtrudePx / minPixel, 1.0, smoothstep(2.5, 4.5, isOut));
+            vec4 projectedExtrude = gl_Position - vertex;
+            projectedExtrude.xy /= diluteScale;
+            gl_Position = vertex + projectedExtrude;
+            dist /= diluteScale;
+            localVertex = vec4(position + vec3(dist, 0.0) * tileRatio / resScale, 1.0);
+        }
+    }
+
     // #284 解决倾斜大时的锯齿问题
     // 改为实时增加outset来解决，避免因为只调整xy而产生错误的深度值
     // if (isRenderingTerrain == 0.0) {
@@ -264,6 +288,7 @@ void main() {
         } else {
             vGammaScale = projDistance / cameraToCenterDistance;
         }
+        vDiluteScale = diluteScale;
         #ifndef ENABLE_TILE_STENCIL
             vPosition = position.xy;
             #ifdef USE_LINE_OFFSET

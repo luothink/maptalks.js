@@ -8,6 +8,7 @@ import { updateOneGeometryFnTypeAttrib } from './util/fn_type_util';
 import { inTerrainTile } from './util/line_offset';
 import deepEuqal from 'fast-deep-equal';
 import { oldPropsKey, externalPropsKey } from '../../renderer/utils/convert_to_painter_features';
+import { generatePickingIndiceIndex } from '../../../packer/pack/util/util';
 import { INVALID_ALTITUDE } from '../../../common/Constant';
 
 const { SYMBOLS_NEED_REBUILD_IN_VT, StyleUtil, FuncTypeUtil } = getVectorPacker();
@@ -332,7 +333,9 @@ class Painter {
             if (!geometries[i]) {
                 continue;
             }
-            if (awareOfTerrain && context && context.isRenderingTerrain && this.isTerrainVector()) {
+            // §26: icon（marker.vert 不消费 aTerrainAltitude）terrainVector 直绘时
+            // 跳过地形高程补算，避免不必要的 _updateTerrainAltitude 调用
+            if (awareOfTerrain && context && context.isRenderingTerrain && this.isTerrainVector() && !this.isIconPainterWithoutTerrainAltitude) {
                 const geometry = geometries[i];
                 const geo = geometry && geometry.geometry;
                 this._updateTerrainAltitude(geo, geo.data, geo.properties, geo.positionSize || geo.desc.positionSize, context);
@@ -396,7 +399,9 @@ class Painter {
         //         return;
         //     }
         // }
-        const isRenderingTerrainVector = context.isRenderingTerrain && this.isTerrainVector();
+        // §26: icon 直绘不走 aTerrainAltitude 过滤（见 isIconPainterWithoutTerrainAltitude），
+        // 否则 addMesh 会把所有 icon mesh 过滤掉导致地形开启时管点全部消失
+        const isRenderingTerrainVector = context.isRenderingTerrain && this.isTerrainVector() && !this.isIconPainterWithoutTerrainAltitude;
         const fbo = this.getRenderFBO(context);
         // 内联可见性过滤：全部可见时复用原数组，避免 filter 数组分配
         let visibleMeshes = meshes;
@@ -730,6 +735,12 @@ class Painter {
         // _bgOpacityFactor 由 callShader 在渲染对应分组前设置
         if (this._bgOpacityFactor !== undefined && this._bgOpacityFactor < 1) {
             uniforms.layerOpacity *= this._bgOpacityFactor;
+        }
+        // §26 terrainSkinIconFix: 蒙皮 FBO 合成阶段不应用瓦片淡入透明度——
+        // marker.frag 中 layerOpacity < 0.05 会 discard，与 alphaTest 叠加后
+        // icon 在蒙皮纹理上可能整块丢失；主渲染阶段行为保持不变。
+        if (context && context.isRenderingTerrainSkin && maptalks.GlobalConfig.terrainSkinIconFix !== false) {
+            uniforms.layerOpacity = 1;
         }
         uniforms.painterContext = context;
         if (renderMeshes !== sourceMeshes) {
@@ -1467,6 +1478,10 @@ class Painter {
 
     highlight(highlights) {
         this._highlighted = highlights;
+        // 【§19-B2】记录"本 painter 曾进入高亮态"：paint() 每帧无条件调用
+        // _highlightMesh，未高亮过的 mesh 既无需清理状态也无需构建
+        // pickingIdIndiceMap，首帧全量懒建会把省下的 clone 成本搬回主线程。
+        this._hasHighlightState = true;
         this._highlightTimestamp = this.layer.getRenderer().getFrameTimestamp();
         this.setToRedraw(true);
     }
@@ -1478,9 +1493,14 @@ class Painter {
     }
 
     _prepareFeatureIds(geometry, glData) {
-        const { featureIds, pickingIdIndiceMap } = glData;
+        const { featureIds } = glData;
         geometry.properties.aFeaIds = featureIds;
-        geometry.properties.pickingIdIndiceMap = pickingIdIndiceMap;
+        // 【§19-B2】pickingIdIndiceMap 不再由 worker 生成并回传（原 Map + Σindices
+        // 个元素的结构化克隆是 receive 的主要成本之一）。这里只存 aPickingId 与
+        // indices 的引用——两者本就被 tile 缓存的 slot data 持有，无额外内存；
+        // 首次 highlight 时在 _highlightMesh 现场构建并缓存。
+        geometry.properties.aPickingIdRef = glData.data ? glData.data.aPickingId : null;
+        geometry.properties.vtIndices = glData.indices;
     }
 
     _highlightMesh(mesh) {
@@ -1488,11 +1508,28 @@ class Painter {
         if (mesh && mesh.properties && mesh.properties.isHalo) {
             return;
         }
+        // 【§19-B2】从未请求过高亮 → 无需清理、无需构建索引（HighlightUtil
+        // 在 highlighted=null 且无历史 timestamp 时本就是纯 no-op）。
+        // highlight()/cancelAllHighlight() 会把 _hasHighlightState 置真，
+        // 之后每帧照常走清理与应用路径。
+        if (!this._hasHighlightState) {
+            return;
+        }
         const properties = mesh instanceof reshader.InstancedMesh ? mesh.properties : mesh.geometry.properties;
         if (!properties) {
             return;
         }
-        const { pickingIdIndiceMap } = properties;
+        let { pickingIdIndiceMap } = properties;
+        if (pickingIdIndiceMap === undefined) {
+            // 【§19-B2】懒建：首次 highlight 时从 aPickingId + indices 现场生成，
+            // 构建后缓存并释放引用；aPickingIdRef/vtIndices 为空（无 feature 绑定
+            // 数据的 mesh）时缓存 null，与旧行为一致——不支持高亮。
+            const { aPickingIdRef, vtIndices } = properties;
+            pickingIdIndiceMap = aPickingIdRef && vtIndices ? generatePickingIndiceIndex(aPickingIdRef, vtIndices) : null;
+            properties.pickingIdIndiceMap = pickingIdIndiceMap;
+            properties.aPickingIdRef = null;
+            properties.vtIndices = null;
+        }
         // 无 pickingIdIndiceMap 的 mesh（如无 feature 绑定数据的 mesh）不支持高亮
         if (!pickingIdIndiceMap) {
             return;

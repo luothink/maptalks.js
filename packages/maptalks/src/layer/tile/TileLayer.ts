@@ -87,6 +87,7 @@ class TileHashset {
  * @property              [options.crossOrigin=null]    - tile image's corssOrigin
  * @property             [options.fadeAnimation=true]  - fade animation when loading tiles
  * @property              [options.fadeDuration=300]    - fading animation duration in ms, default is 300 (18 frames)
+ * @property              [options.maxBackgroundTileZoomGap=0] - max zoom gap of parent/stale background tiles (0 = unlimited); set 1 on raster label layers to avoid magnified text while zooming in
  * @property             [options.debug=false]         - if set to true, tiles will have borders and a title of its coordinates.
  * @property              [options.renderer=gl]         - TileLayer's renderer, canvas or gl. gl tiles requires image CORS that canvas doesn't. canvas tiles can't pitch.
  * @property              [options.maxCacheSize=256]    - maximum number of tiles to cache
@@ -136,6 +137,10 @@ const options: TileLayerOptionsType = {
     'fadeAnimation': !IS_NODE,
 
     'fadeDuration': 300,
+
+    // §24 0 = 不限制；由 GlobalConfig.maxBackgroundTileZoomGap 提供全局默认，
+    // 注记等"文字烤进瓦片"的图层可单独设置较小值（见 TileLayerOptionsType）。
+    'maxBackgroundTileZoomGap': 0,
 
     'debug': false,
 
@@ -1782,6 +1787,13 @@ export type TileLayerOptionsType = LayerOptionsType & {
     crossOrigin?: string;
     fadeAnimation?: boolean;
     fadeDuration?: number;
+    /**
+     * §24 背景瓦片最大层级差（0 = 不限制，继承 GlobalConfig）。
+     * 注记（烤进栅格瓦片的文字）图层建议设为 1：放大时不再把 z12 的
+     * 低层级注记瓦片拉伸 2^6 倍画成巨幅模糊字；新层级注记瓦片到达后
+     * 再以 fadeDuration 淡入。缺失注记是短暂的透明空洞，不会产生白块。
+     */
+    maxBackgroundTileZoomGap?: number;
     debug?: boolean;
     renderer?: 'gl' | 'canvas';
     maxCacheSize?: number;

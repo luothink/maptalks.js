@@ -47,6 +47,12 @@ class IconPainter extends CollisionPainter {
         this.isLabelCollides = isLabelCollides.bind(this);
 
         this._meshesToCheck = [];
+        // §26: marker.vert 不消费 aTerrainAltitude，terrainVector 直绘时不应
+        // 按「是否带地形高程属性」过滤 icon mesh。
+        this.isIconPainterWithoutTerrainAltitude = true;
+        // §26: 由 getUniformValues 每次绘制前刷新，extraCommandProps 回调读取
+        this._terrainSkinPass = false;
+        this._terrainDepthAlways = false;
     }
 
     needToRefreshTerrainTileOnZooming() {
@@ -60,11 +66,24 @@ class IconPainter extends CollisionPainter {
         return false;
     }
 
+    // §26: terrainIconDirect 开关——icon 改走与 text 一致的 terrainVector 屏幕直绘，
+    // 绕过 terrain skin FBO 合成（marker.vert 不消费 aTerrainAltitude，蒙皮路径的
+    // stencil/depth/layerOpacity 状态问题对 icon 无修复必要时可整体避开）。
+    _isTerrainIconDirect() {
+        return maptalks.GlobalConfig.terrainIconDirect !== false && this.layer.options.awareOfTerrain;
+    }
+
     isTerrainVector() {
+        if (this._isTerrainIconDirect()) {
+            return true;
+        }
         return this.layer.options.awareOfTerrain && !this.needToRefreshTerrainTileOnZooming();
     }
 
     isTerrainSkin() {
+        if (this._isTerrainIconDirect()) {
+            return false;
+        }
         return super.isTerrainSkin() && this.needToRefreshTerrainTileOnZooming();
     }
 
@@ -699,8 +718,11 @@ class IconPainter extends CollisionPainter {
 
         const iconExtraCommandProps = {
             viewport,
+            // §26 terrainSkinIconFix: 蒙皮 FBO 阶段关闭 stencil（蒙皮纹理每瓦片 clear，
+            // 且 icon 不依赖 tile stencil 分组，常开的 stencil replace 会在部分 FBO
+            // 状态下丢弃像素）；非蒙皮阶段保持原行为不变。
             stencil: {
-                enable: true,
+                enable: () => !this._terrainSkinPass,
                 func: {
                     cmp: '<=',
                     ref: (context, props) => {
@@ -725,9 +747,19 @@ class IconPainter extends CollisionPainter {
                     return this.sceneConfig.depthRange || [0, 1];
                 },
                 func: () => {
+                    // §26 terrainSkinIconFix: 蒙皮 FBO 无地形深度信息，depthFunc/depthMask
+                    // 会让部分样式的 icon 被深度测试丢弃，蒙皮阶段降级为 always+不写深度。
+                    if (this._terrainDepthAlways) {
+                        return 'always';
+                    }
                     return this.sceneConfig.depthFunc || 'always';
                 },
-                mask: isNil(this.sceneConfig.depthMask) ? true : this.sceneConfig.depthMask
+                mask: () => {
+                    if (this._terrainDepthAlways) {
+                        return false;
+                    }
+                    return isNil(this.sceneConfig.depthMask) ? true : this.sceneConfig.depthMask;
+                }
             },
             polygonOffset: {
                 enable: true,
@@ -800,6 +832,11 @@ class IconPainter extends CollisionPainter {
 
     getUniformValues(map, context) {
         const isRenderingTerrainSkin = context && context.isRenderingTerrainSkin;
+        // §26 terrainSkinIconFix: 标记当前帧是否处于地形蒙皮 FBO 阶段，
+        // 供 extraCommandProps 的 stencil/depth 动态回调读取。
+        const fixEnabled = maptalks.GlobalConfig.terrainSkinIconFix !== false;
+        this._terrainSkinPass = !!(isRenderingTerrainSkin && fixEnabled);
+        this._terrainDepthAlways = !!(fixEnabled && context && context.isRenderingTerrain && (this._terrainSkinPass || this._isTerrainIconDirect()));
         const tileSize = this.layer.getTileSize().width;
         const projViewMatrix = isRenderingTerrainSkin ? IDENTITY_ARR : map.projViewMatrix;
 

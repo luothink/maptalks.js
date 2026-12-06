@@ -746,6 +746,24 @@ export const onmessage = function (message, postResponse) {
         abort(data.params.url, () => {
             postResponse(null, {}, []);
         });
+    } else if (data.command === 'triangulateFromHeights') {
+        // P2-2: 主线程父级回退路径的 createMartiniData 下沉。
+        // heights.data.buffer 由主线程以 transferable 发送（切片副本，主线程不保留），
+        // mesh 三个 buffer 回传时 transfer，主线程零拷贝接住。
+        const { heights, terrainWidth, error, hasSkirts } = data.params;
+        let mesh = null;
+        let err = null;
+        try {
+            mesh = createMartiniData(error, heights, terrainWidth, hasSkirts);
+        } catch (e) {
+            err = e && e.message || String(e);
+        }
+        if (err || !mesh) {
+            postResponse(err || 'martini failed', null, []);
+            return;
+        }
+        const transferables = [mesh.positions.buffer, mesh.texcoords.buffer, mesh.triangles.buffer];
+        postResponse(null, { mesh }, transferables);
     }
 }
 

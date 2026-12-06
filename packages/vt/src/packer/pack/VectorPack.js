@@ -7,7 +7,7 @@ import convertGeometry from './util/convert_geometry';
 import { extend, isNil } from '../style/Util';
 import { loadFunctionTypes, interpolated, piecewiseConstant } from '@maptalks/function-type';
 import { isFnTypeSymbol, isNumber, hasOwn } from '../style/Util';
-import { getHeightValue, generatePickingIndiceIndex } from './util/util';
+import { getHeightValue } from './util/util';
 import StyledVector from './StyledVector';
 import { packPosition/*, unpackPosition*/ } from './util/pack_position';
 import { compileFilter, isExpression, createExpression, getExpressionType, isInterpolated } from '../style/Filter';
@@ -647,7 +647,11 @@ export default class VectorPack {
             result.featureIds = [];
         }
 
-        result.pickingIdIndiceMap = generatePickingIndiceIndex(feaIdxValues, result.indices);
+        // 【§19-B2】不再在 worker 端生成 pickingIdIndiceMap（Map<feaIdx, indice[]>，
+        // 元素总数与 indices.length 同阶）：它曾经是 receive 结构化克隆的主要成本
+        // 之一。主线程在首次 highlight 时用已持有的 aPickingId + indices 引用
+        // 现场构建（见 Painter._highlightMesh），两者本就被 tile 缓存的 slot
+        // data 持有，懒建不增加内存。
         return result;
     }
 

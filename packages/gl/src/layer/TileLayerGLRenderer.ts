@@ -205,8 +205,36 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
         // mix the loaded parent tile texture in the fragment shader; the mesh
         // stays opaque, so progress 0 fully shows parent imagery instead of
         // leaking the map background.
-        const fadeProgress = this.getTileFadingOpacity(tileImage);
+        const zoomTransition = !!(this as any)._isZoomingOrSettling;
+        const rawFadeProgress = this.getTileFadingOpacity(tileImage);
+        let fadeProgress = rawFadeProgress;
         const props = mesh.properties;
+        // §25 单调淡入会话（单调 u_fade_t + _coveredTiles 父子共存）：
+        // 会话按 tileImage.loadTime 分代，起始即锁定渲染模式与父级纹理，
+        // 跨帧/跨 pass 保持一致，不因 zoomTransition true→false、父级缓存
+        // 进出、current↔background pass 切换而回退可见度或撤销 HAS_CROSSFADE。
+        // tileFadeMonotonic === false 时整段跳过，完全回退 §24 行为。
+        const monotonic = (maptalks as any).GlobalConfig?.tileFadeMonotonic !== false;
+        const fading = rawFadeProgress < 1;
+        // 显式标注会话结构：TS 会从字面量推断 mode: null，后续赋值字符串会报错
+        let session: {
+            loadTime: number,
+            mode: 'crossfade' | 'opaque' | 'alpha' | null,
+            parent: reshader.Texture2D | null,
+            offset: number[] | null,
+            scale: number | null
+        } | null | undefined = props._fadeSession;
+        if (monotonic) {
+            if (!session || session.loadTime !== tileImage.loadTime) {
+                session = props._fadeSession = {
+                    loadTime: tileImage.loadTime, mode: null, parent: null, offset: null, scale: null
+                };
+            }
+            if (!fading) {
+                session.mode = null;
+                session.parent = null;
+            }
+        }
         // 每帧重新解析父级：父级瓦片可能在淡入期间被淘汰，其纹理会回池并在
         // 池溢出时被销毁。crossFade 为 null（父级消失）时必须立即解除 mesh 对
         // 该纹理的引用（define/uniform），否则 mesh 会带着已销毁纹理继续渲染，
@@ -216,8 +244,98 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
         // reference immediately, otherwise the mesh keeps rendering with a
         // disposed texture and crashes the regl pipeline.
         let crossFade: { texture: reshader.Texture2D, offset: number[], scale: number } | null = null;
-        if (fadeProgress < 1 && this.drawingCurrentTiles && !this.drawingChildTiles && !this.drawingParentTiles) {
-            crossFade = this._getCrossFadeParent(tileInfo);
+        // 【§22 crossfade 纹理守护】GlobalConfig.crossFadeTextureGuard（默认 true）：
+        // ① 引用计数：crossfade 建立时对父级纹理 _fadeRefCount++，解除时 --，
+        //   TexturePoolable 溢出淘汰会跳过被引用纹理，防止父级中途淘汰后其纹理
+        //   在池中被销毁而子级 mesh 仍持有（悬空引用连锁崩溃）；
+        // ② 代号检测：Texture2D.setConfig 递增 _gen，若所引用的父级纹理被池回收
+        //   复用（内容被替换为别的瓦片），本帧立即解除引用当作父级消失处理。
+        const fadeGuard = (maptalks as any).GlobalConfig?.crossFadeTextureGuard !== false;
+        const releaseFadeRef = (tex: any) => {
+            if (!fadeGuard || !tex || !(tex._fadeRefCount > 0)) {
+                return;
+            }
+            tex._fadeRefCount--;
+        };
+        // §25 会话锁定解析：会话首帧（当前瓦片 pass）解析一次父级并锁定模式，
+        // 之后 crossfade 模式直接复用会话缓存的父级纹理/偏移/比例，不再逐帧
+        // 重解析 _findParentTile——父级瓦片缓存的短暂进出不再导致 HAS_CROSSFADE
+        // define 中途撤销（f13→f14 zs:true→false 时 mix=0.944 被撤销的根因）。
+        // tileFadeMonotonic === false 时保持 §24 逐帧重解析行为。
+        const inCurrentPass = !!(this.drawingCurrentTiles && !this.drawingChildTiles && !this.drawingParentTiles);
+        // §25 补充：缩放过渡期间在背景 pass（parent/child pass）首帧淡入的瓦片
+        // 也立即锁定 opaque——否则 zs:true→false 边界上这些瓦片依赖
+        // zoomTransition 的临时补偿失效，op 从 1 掉回 raw（A 变体 f17 op 1→0.44）。
+        if (monotonic && session && fading && !session.mode && zoomTransition && !inCurrentPass) {
+            session.mode = 'opaque';
+        }
+        if (fadeProgress < 1 && inCurrentPass) {
+            if (monotonic && session) {
+                if (!session.mode) {
+                    crossFade = this._getCrossFadeParent(tileInfo);
+                    if (crossFade && fadeGuard && (props as any)._lastFadeParent === crossFade.texture
+                        && (crossFade.texture as any)._gen !== (props as any)._lastFadeGen) {
+                        // 纹理被池回收复用：内容已被替换，解除引用
+                        crossFade = null;
+                    }
+                    if (crossFade) {
+                        session.mode = 'crossfade';
+                        session.parent = crossFade.texture;
+                        session.offset = crossFade.offset;
+                        session.scale = crossFade.scale;
+                    } else {
+                        // 起始无父级：缩放过渡期锁定不透明，平移期自然 alpha 淡入
+                        session.mode = zoomTransition ? 'opaque' : 'alpha';
+                    }
+                } else if (session.mode === 'crossfade') {
+                    // 会话内复用锁定的父级纹理，仅校验存活：config 被销毁（dispose）
+                    // 或 _gen 变化（池回收复用）才判失效，降级为不透明而非回落半透明
+                    const tex = session.parent as any;
+                    const dead = !tex || !tex.config
+                        || (fadeGuard && (props as any)._lastFadeParent === tex
+                            && tex._gen !== (props as any)._lastFadeGen);
+                    if (dead) {
+                        session.mode = 'opaque';
+                        session.parent = null;
+                    } else {
+                        crossFade = {
+                            texture: tex,
+                            offset: session.offset as number[],
+                            scale: session.scale as number
+                        };
+                    }
+                }
+                // mode 'opaque' / 'alpha'：不解析父级，crossFade 保持 null
+            } else {
+                crossFade = this._getCrossFadeParent(tileInfo);
+                if (crossFade && fadeGuard && (props as any)._lastFadeParent === crossFade.texture
+                    && (crossFade.texture as any)._gen !== (props as any)._lastFadeGen) {
+                    crossFade = null;
+                }
+            }
+        }
+        // §24 缩放期禁止"无父级纹理的 alpha 淡入"：新瓦片 0→1 与背景层
+        // 0.72→0 同时衰减会产生旧版注释所述的明暗脉动/闪烁。
+        // 有父级纹理时走片元级 mix(parent, child, progress)（mesh 保持不透明），
+        // 没有父级纹理时直接按不透明上屏（在无 parent 时用整体 opacity
+        // 淡入，但这里背景层已有自己的渐变，避免双重混合更稳定）。
+        // §25 会话级 opaque 补偿：模式在会话首帧锁定后不依赖 zoomTransition 存续，
+        // 缩放过渡结束（zs:true→false）不再把不透明度打回 raw 值（B/D 变体
+        // opReversal/opJump 的根因）。会话尚未锁定（背景 pass 前置帧）时沿用
+        // zoomTransition 判断，与 §24 行为一致。
+        const opaqueCompensate = monotonic && session
+            ? (session.mode === 'opaque' || (!session.mode && zoomTransition))
+            : !!zoomTransition;
+        if (opaqueCompensate && rawFadeProgress < 1 && !crossFade) {
+            fadeProgress = 1;
+            opacity = rawFadeProgress > 0 ? opacity / rawFadeProgress : layerOpacity;
+        } else if (monotonic && session && session.mode === 'crossfade' && rawFadeProgress < 1 && !crossFade) {
+            // crossfade 会话 mesh 在背景 pass 绘制：会话门槛让 HAS_CROSSFADE
+            // define 保持生效，但本帧不走 crossFade 应用分支——若按 raw alpha
+            // 上屏，与 define 叠加会造成近全透明闪帧（f20 op 1→0.023）。
+            // 保持不透明并推进 fadeMix，视觉与当前 pass 一致。
+            opacity = layerOpacity;
+            mesh.setUniform('fadeMix', rawFadeProgress);
         }
         if (crossFade) {
             opacity = layerOpacity;
@@ -226,6 +344,12 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
                 mesh.setDefines({ 'HAS_CROSSFADE': 1 });
             }
             if (props._lastFadeParent !== crossFade.texture) {
+                if (fadeGuard) {
+                    releaseFadeRef((props as any)._lastFadeParent);
+                    const tex = crossFade.texture as any;
+                    tex._fadeRefCount = (tex._fadeRefCount || 0) + 1;
+                    (props as any)._lastFadeGen = tex._gen;
+                }
                 props._lastFadeParent = crossFade.texture;
                 // 关键：必须用 mesh 级 uniform 而非 material.set。
                 // Material.set 默认会在覆盖同名纹理 uniform 时 dispose 旧值
@@ -263,15 +387,24 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
                 props._lastFadeScale = crossFade.scale;
                 mesh.setUniform('fadeParentScale', crossFade.scale);
             }
-        } else if (props._lastCrossFade) {
-            // 淡入结束 / 不在当前瓦片集合 / 父级中途消失：立即解除对父级纹理的
-            // 引用——父级瓦片随时可能被淘汰、其纹理被回收进纹理池并在池溢出时
-            // 销毁，残留引用会让 mesh 长期持有已销毁纹理。uniform 置 null 并移除
-            // define，悬空引用即释放。
+        } else if (props._lastCrossFade
+            // §25：crossfade 会话进行中（本帧仅在背景 pass 绘制、或父级解析被
+            // 会话跳过）不撤销 HAS_CROSSFADE define——撤销会让父级影像与本
+            // 级瓦片在同一 fade 中途突变（cur:true→par:true / cfLoss 根因之一）。
+            // 会话结束（rawFadeProgress 达 1）或父级失效降级（mode 已改写）后
+            // 恢复原有解除逻辑。
+            && !(monotonic && session && session.mode === 'crossfade' && rawFadeProgress < 1)) {
+            // 淡入结束 / 不在当前瓦片集合 / 父级中途消失 / 纹理被池回收复用：
+            // 立即解除对父级纹理的引用——父级瓦片随时可能被淘汰、其纹理被回收
+            // 进纹理池并在池溢出时销毁，残留引用会让 mesh 长期持有已销毁纹理。
+            // uniform 置 null 并移除 define，悬空引用即释放；§22 守护开启时
+            // 同步递减 _fadeRefCount，让纹理重新可被池淘汰。
             // Fade finished / not in current-tile pass / parent evicted mid-fade:
             // release the parent texture reference immediately.
             props._lastCrossFade = false;
-            delete props._lastFadeParent;
+            releaseFadeRef((props as any)._lastFadeParent);
+            delete (props as any)._lastFadeParent;
+            delete (props as any)._lastFadeGen;
             mesh.setUniform('fadeParentTexture', null);
             mesh.setUniform('fadeParentOffset', null);
             mesh.setUniform('fadeParentScale', null);
@@ -295,7 +428,10 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
             mesh.setUniform('isCurrentTiles', isCurrent);
         }
         this._tileMeshes.push(mesh);
-        if ((this as any).getTileFadingOpacity(tileImage) < 1) {
+        // §25：opaque 补偿把 fadeProgress 置 1 后，仍需以 rawFadeProgress 续跑
+        // 重绘，直到淡入状态机走完（否则补偿帧后无人触发 setToRedraw，
+        // fade 完成回调/会话复位可能被卡住）。
+        if (fadeProgress < 1 || (monotonic && rawFadeProgress < 1)) {
             this.setToRedraw();
         }
     }
