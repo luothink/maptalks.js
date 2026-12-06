@@ -264,6 +264,10 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
 
         draw(timestamp: number, context): number {
             const map = this.getMap();
+            // 【§30·F4】首次绘制时刻：firstFramePyramidBias 的 boot 窗口起点
+            if (this._bootTimestamp === undefined) {
+                this._bootTimestamp = Date.now();
+            }
             if ((this as any).isDrawable && !(this as any).isDrawable()) {
                 return;
             }
@@ -2416,8 +2420,29 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             // const zoomOffset = layer.options['zoomOffset'];
             const d = sr.getZoomDirection();
             const res = info.res;
-            const center = info.extent2d.getCenter(),
-                prj = layer._project(map._pointToPrjAtRes(center, res));
+            // 【§30·F2】蒙皮瓦片（TerrainLayer.getSkinTiles 合成，仅 idx/idy）与部分
+            // 金字塔子节点没有 extent2d/res，旧代码 info.extent2d.getCenter() 直接
+            // TypeError 崩掉整帧渲染（TerrainLayerRenderer._prepareChildTerrainSkin
+            // → findParentTile 首屏必崩）。退化为 idx/idy → 2d 点 → 投影坐标换算
+            // 瓦片中心（与 extent2d 中心等价），无 extent2d 也能找到父级。
+            let prj;
+            if (info.extent2d && isNumber(res)) {
+                prj = layer._project(map._pointToPrjAtRes(info.extent2d.getCenter(), res));
+            } else {
+                const idx = isNumber(info.idx) ? info.idx : (isNumber(info.x) ? info.x : null);
+                const idy = isNumber(info.idy) ? info.idy : (isNumber(info.y) ? info.y : null);
+                if (idx === null || idy === null || !isNumber(info.z)) {
+                    return null;
+                }
+                const layerRes = isNumber(res) ? res : sr.getResolution(info.z);
+                const tileSize = layer.getTileSize().width || 256;
+                const ts = layer._getTileConfig().tileSystem;
+                const sx = ts['scale']['x'], sy = ts['scale']['y'];
+                // _getTileNum 的逆运算：point = idx/scale * tileSize * res（再进半格取中心）
+                const px = (idx / sx + sx * 0.5) * tileSize * layerRes;
+                const py = (idy / sy + sy * 0.5) * tileSize * layerRes;
+                prj = layer._project(map._pointToPrjAtRes(new Point(px, py), layerRes));
+            }
             for (let diff = 1; diff <= zoomDiff; diff++) {
                 const z = info.z - d * diff;
                 const res = sr.getResolution(z);

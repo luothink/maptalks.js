@@ -722,6 +722,22 @@ class TileLayer extends Layer {
         if (isNil(maxError)) {
             maxError = DEFAULT_MAXERROR;
         }
+        // 【§30·F4】首屏金字塔 LOD 偏置：maptalks 金字塔模式按屏幕空间误差
+        // 自顶向下细分，首帧大误差下整个视口会被选成低 zoom 的「整城大瓦片」。
+        // **默认关闭（false）**：headless 软渲染下 bias=8 有收益，但真机反馈
+        // 更慢——「粗内容先出、到货裂化」渐进显示，跳过它意味着
+        // 首屏干等本级瓦片洪峰（烘焙粒度服务下关键路径不变），且挤占 worker
+        // 解析队列。软渲染环境可显式设 8；===false 或图层
+        // options.pyramidBootBias===false 回退标准 LOD。
+        const __pyrBias = GlobalConfig.firstFramePyramidBias;
+        if (typeof __pyrBias === 'number' && __pyrBias > 1) {
+            const bootReserveMs = GlobalConfig.firstFramePyramidBootMs || 0;
+            const renderer = this.getRenderer();
+            const bootStart = renderer && renderer._bootTimestamp;
+            if (bootReserveMs > 0 && bootStart && (Date.now() - bootStart) < bootReserveMs) {
+                maxError = maxError / __pyrBias;
+            }
+        }
         const error = this._getScreenSpaceError(node, glScale, maxZoom, offset);
 
         return error >= maxError ? TileVisibility.VISIBLE : TileVisibility.SCREEN_ERROR_TOO_SMALL;

@@ -857,5 +857,67 @@ const GlobalConfig = {
      * 重新膨胀（抖动）。设为 false 回退 §24 原公式。
      */
     dynamicCacheAccountPins: true,
+
+    /**
+     * §30 首屏 IBL 预滤波的 SH 球谐计算是否走 worker。
+     * headless SwiftShader 下同步 SH+readPixels 占 ~3.9s，worker 化有收益；
+     * 但**真机硬件 GPU 上同步 SH 仅 ~百 ms**，而 LightWorker 与 vt worker 共享
+     * 同一 worker 池——异步 SH 会排进正忙于编译 vt adapter/解析瓦片的队列，
+     * 推迟灯光/天空盒就绪（真机用户反馈首屏反而更慢）。默认 false 保持同步；
+     * 仅软件渲染环境建议显式开 true。ambient.resource.asynchronous !== false
+     * 且本开关 true 时才走 worker。
+     */
+    iblAsyncSH: false,
+
+    /**
+     * §30 首屏金字塔 LOD 偏置倍数（>1 生效）。**默认 false（关闭）**：
+     * headless 下 bias=8 让首屏跳过 z9 粗内容直取本级，firstBlue 快 1-2s；
+     * 但真机反馈更慢——金字塔「粗内容先出、到货裂化」渐进
+     * 显示，跳过它意味着首屏干等本级瓦片（本平台 VT 服务各 zoom 都是全城
+     * 烘焙，z10 中心单片同为 ~6.5MB，关键路径不变），且本级 40+ 瓦片洪峰
+     * 挤占 2-worker 解析队列，关键瓦片反而更晚。软渲染环境可显式开 8。
+     * ===false 回退标准 LOD；图层 options.pyramidBootBias===false 单层回退。
+     */
+    firstFramePyramidBias: false,
+
+    /**
+     * §30 首屏 boot 期时长（毫秒）：从渲染器首次绘制起算，窗口内生效
+     * firstFramePyramidBias（该开关默认 false 时本项无效果）。保留作为
+     * 软渲染环境显式启用 bias 时的窗口配置。
+     */
+    firstFramePyramidBootMs: 8000,
+
+    /**
+     * §30 VT 渲染器 worker ready 前的「只入队不绘制」瓦片预取。
+     * 默认 true：worker addLayer 往返期间网络 fetch 与 worker boot 并行，
+     * ready 后数据已在解析缓存（真机/headless 双向验证无负效应，纯赢）。
+     * ===false 回退旧行为（ready 前不发任何瓦片请求）。
+     */
+    vtPrefetchBeforeWorkerReady: true,
+
+    /**
+     * §31 Worker 预创建开关（默认 true）。平台入口调用 maptalks.preloadWorkers
+     * ('@maptalks/vt') 时提前完成 worker 池创建、blob 编译与 adapter 注入，
+     * 与主线程首屏 boot 重叠（幂等，重复调用无害）；===false 时 preloadWorkers
+     * 直接返回（由调用方判断）。
+     *
+     * 【§31.1 同 URL 去重（vtDedupSameUrlFetch）已回退】：曾实现 worker 内
+     * 跨图层 in-flight fetch 合并（三层管网共用 urlTemplate 时同 URL 只发一次
+     * Ajax），headless 真机验证发现部分瓦片请求在 worker 内挂死（首发起者
+     * 唤醒后仍不回调，疑似与 BaseLayerWorker.loadings/_sendTileData 链路的
+     * 时序耦合），表现为首屏管网显示不全（tilesLoading 恒 12 片不减）。已
+     * 完整回退到各图层独立 fetch 的旧行为；字节去重由既有共享 TILE_CACHE
+     *（非并发窗口）承担。后续如重做需先在单测中复现挂死时序。
+     */
+    vtPreloadWorkers: true,
+
+    /**
+     * §31 IBL 预滤波延后（毫秒，默认 3500）。天空盒/HDR 图片就绪后延后该时长
+     * 再执行 createIBLMaps（prefilter readPixels + SH 球谐积分，同步阻塞主线程
+     * 3-4s）。延后窗口内首批 VT 瓦片的请求/传输优先，IBL 与之并行；PBR 环境
+     * 反射在 IBL 就绪前用默认光照兜底（各 painter 空值安全）。===0/false 立即
+     * 执行旧行为。
+     */
+    iblDeferMs: 3500,
 };
 export default GlobalConfig;

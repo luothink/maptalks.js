@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/ban-types */
 import { isFunction } from "../util/common.js";
-import { getWorkerPool, pushAdapterCreated } from "./CoreWorkers.js";
+import { pushAdapterCreated, adapterHasCreated } from "./CoreWorkers.js";
+import { getGlobalWorkerPool } from "./WorkerPool.js";
 
 type AdapterFunction = (
     exports: {
@@ -259,7 +260,7 @@ export function createAdapter(key: string, cb: Function) {
         }
     }
     adapter = `(${adapter})`;
-    const workerPool = getWorkerPool();
+    const workerPool = getGlobalWorkerPool();
     if (!workerPool) {
         return;
     }
@@ -289,4 +290,35 @@ export function createAdapter(key: string, cb: Function) {
             messageType: "createAdapter",
         });
     });
+}
+
+/**
+ * 【§31】Worker 预创建：在应用入口（图层创建前）提前完成 worker 池创建、
+ * worker blob 编译与指定 adapter 的注入，使这三步与主线程首屏 boot
+ * （React 渲染 / 地图创建 / 首次绘制）重叠。随后第一个该 workerKey 的
+ * Actor 构造时 workersHasCreated() && adapterHasCreated(key) 均已为真，
+ * 跳过 initializing 流程直接可用——消除 Actor 构造 → addLayer 回执间
+ * 的 4-5s 串行等待（headless 实测 worker blob 顶层执行 ~4.1s）。
+ * @param workerKey adapter key，如 '@maptalks/vt'；缺省则只建池不注入
+ * @returns 池中 worker 数（0 = 环境不支持或已创建过）
+ */
+export function preloadWorkers(workerKey?: string): number {
+    if (typeof window === "undefined") {
+        return 0;
+    }
+    const pool = getGlobalWorkerPool();
+    if (!pool) {
+        return 0;
+    }
+    // 幂等：池已存在且 adapter 已注入时直接返回
+    if (pool.workers && (!workerKey || adapterHasCreated(workerKey))) {
+        return pool.workers.length;
+    }
+    const count = pool.acquire(-1) ? pool.workers.length : 0;
+    if (count > 0 && workerKey && !adapterHasCreated(workerKey)) {
+        createAdapter(workerKey, () => {
+            // 注入完成，无后续动作；第一个 Actor 会直接走同步路径
+        });
+    }
+    return count;
 }

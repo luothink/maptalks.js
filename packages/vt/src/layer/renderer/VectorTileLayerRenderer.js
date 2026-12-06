@@ -722,15 +722,44 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
     }
 
     draw(timestamp, parentContext) {
+        const layer = this.layer;
+        this.prepareCanvas();
+        // 【§30·F3】worker addLayer 往返期间（真机 ~4.5s，与 worker blob 顶层执行
+        // 串行）旧代码直接 return，瓦片队列完全不跑：金字塔父级与本机瓦片的网络
+        // 请求被压到 ready 之后才开始,改为：仅 !this.ready（worker 初始化中）且样式已就绪时，
+        // 执行「只入队不绘制」的预取——走基类的覆盖计算 + loadTileQueue（fetch
+        // 与 worker boot 并行；数据回传由 _onReceiveMVTData→_parseMVTData 正常
+        // 入缓存，ready 后首帧直接命中）。!layer.ready（样式未就绪）仍整帧跳过。
+        // GlobalConfig.vtPrefetchBeforeWorkerReady === false 回退旧行为。
+        if (!this.ready && !layer.ready) {
+            return;
+        }
+        if (!this.ready && maptalks.GlobalConfig.vtPrefetchBeforeWorkerReady !== false) {
+            if (!this._frameTiles || this._frameTiles.timestamp !== timestamp) {
+                const currentTiles = this._getTilesInCurrentFrame();
+                if (currentTiles) {
+                    this._frameTiles = currentTiles;
+                    this._frameTiles.timestamp = timestamp;
+                    if (currentTiles.loadingCount) {
+                        // eslint-disable-next-line no-undef
+                        if (typeof window !== 'undefined' && window.__pfLog !== 'done') {
+                            (window.__pfLog = window.__pfLog || []).push({
+                                t: Math.round(performance.now()),
+                                zoom: this._tileZoom,
+                                q: Object.keys(currentTiles.tileQueue || {}).length,
+                                cnt: currentTiles.loadingCount
+                            });
+                            if (window.__pfLog.length >= 12) window.__pfLog.push('done'), window.__pfLog = window.__pfLog.filter(x => x === 'done' ? true : true) && window.__pfLog;
+                        }
+                        this.loadTileQueue(currentTiles.tileQueue);
+                    }
+                }
+            }
+            return;
+        }
         if (this._currentTimestamp !== timestamp) {
             this._needRetire = false;
             this._setPluginIndex();
-        }
-        const layer = this.layer;
-        this.prepareCanvas();
-        if (!this.ready || !layer.ready) {
-            // this.completeRender();
-            return;
         }
         const { plugins, featurePlugins } = this._preparePlugins();
 

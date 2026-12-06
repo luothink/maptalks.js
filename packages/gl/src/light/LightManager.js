@@ -1,6 +1,6 @@
 import createREGL from '@maptalks/regl';
 import * as reshader from '../reshader';
-import { worker, Util } from 'maptalks';
+import { worker, Util, GlobalConfig } from 'maptalks';
 
 let actor;
 function getWorkerActor() {
@@ -178,16 +178,15 @@ class LightManager {
 
     _onHDRLoaded() {
         if (this._hdr) {
-            this._createIBLMaps(this._hdr).then(maps => {
-                this._iblMaps = maps;
-                this._map.fire('updatelights', { 'ambientUpdate': true });
-                if (this.getAmbientLight().debug) {
-                    console.log(`ambientLight hdr loadend`);
-                }
-            })
-            // this._hdr.dispose();
-            // delete this._hdr;
-
+            this._deferIBL(() => {
+                this._createIBLMaps(this._hdr).then(maps => {
+                    this._iblMaps = maps;
+                    this._map.fire('updatelights', { 'ambientUpdate': true });
+                    if (this.getAmbientLight().debug) {
+                        console.log(`ambientLight hdr loadend`);
+                    }
+                })
+            });
         }
     }
 
@@ -196,13 +195,35 @@ class LightManager {
     }
 
     _onSkyboxLoaded(images) {
-        this._createIBLMaps(images).then(maps => {
-            this._iblMaps = maps;
-            this._map.fire('updatelights', { 'ambientUpdate': true });
-            if (this.getAmbientLight().debug) {
-                console.log(`ambientLight skybox loadend`);
-            }
-        })
+        this._deferIBL(() => {
+            this._createIBLMaps(images).then(maps => {
+                this._iblMaps = maps;
+                this._map.fire('updatelights', { 'ambientUpdate': true });
+                if (this.getAmbientLight().debug) {
+                    console.log(`ambientLight skybox loadend`);
+                }
+            })
+        });
+    }
+
+    /**
+     * 【§31 首屏】IBL 预滤波延后：天空盒/HDR 图片就绪后不立即执行
+     * createIBLMaps（prefilter 9 级 mipmap×6 面 readPixels + SH 球谐积分，
+     * 同步阻塞主线程 3-4s——headless SwiftShader 下把 VT 首批瓦片的派发压到
+     * 6s 之后，真机上也与瓦片解析抢主线程）。改为 setTimeout 延后
+     * GlobalConfig.iblDeferMs（默认 3500ms）执行：此时首批瓦片请求已发往
+     * worker，IBL 的重计算与瓦片网络传输/worker 解析并行，不再挡首帧。
+     * 延迟窗口内 getAmbientResource() 为空，各 painter 已有空值兜底
+     * （PBR 材质用无环境反射的默认光照，天空背景由 skybox 纹理单独绘制）。
+     * ===0 / ===false 回退立即执行旧行为。
+     */
+    _deferIBL(fn) {
+        const deferMs = GlobalConfig.iblDeferMs;
+        if (deferMs === 0 || deferMs === false) {
+            fn();
+            return;
+        }
+        setTimeout(fn, deferMs > 0 ? deferMs : 3500);
     }
 
     _createIBLMaps(envTexture) {
@@ -211,7 +232,15 @@ class LightManager {
             const config = this._config.ambient.resource;
             const cubeSize = config.prefilterCubeSize || PREFILTER_CUBE_SIZE;
             const regl = this._tryToGetREGLContext(this._map);
-            const asynchronous = config.asynchronous;
+            // 【§30·F1】IBL 预滤波（prefilter 9 级 mipmap×6 面 readPixels + SH 球谐
+            // 9×6×cubeSize² CPU 积分）原为同步主线程执行，真机 trace 实测
+            // EventDispatch(load)→createIBLMapsAsync 单任务 ~3.9s，把首屏 VT 瓦片
+            // 派发压到 6s 之后。SH 部分引擎已有
+            // asynchronous worker 路径（LightWorker），此处默认改为 true，
+            // 显式配置 ambient.resource.asynchronous=false 可回退旧行为；
+            // GlobalConfig.iblAsyncSH === false 同样回退。
+            const asynchronous = config.asynchronous !== false
+                && GlobalConfig.iblAsyncSH !== false;
             reshader.pbr.PBRHelper.createIBLMapsAsync(regl, {
                 updateTime: this.updateTime,
                 asynchronous,

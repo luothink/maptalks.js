@@ -77,7 +77,7 @@ import * as animation from './core/Animation';
 export { symbolizer, animation };
 export { animate } from './core/Animation';
 
-export { registerWorkerAdapter } from './core/worker/Worker';
+export { registerWorkerAdapter, preloadWorkers } from './core/worker/Worker';
 
 import Actor from './core/worker/Actor';
 
