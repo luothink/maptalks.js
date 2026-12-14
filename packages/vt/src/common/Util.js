@@ -171,6 +171,16 @@ export function hasOwn(obj, prop) {
     return Object.prototype.hasOwnProperty.call(obj, prop);
 }
 
+// 【渲染提速】无分配的对象非空判断（替代 Object.keys(obj).length > 0）
+export function hasKeys(obj) {
+    for (const k in obj) {
+        if (hasOwn(obj, k)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 
 
 export function getCentiMeterScale(res, map) {

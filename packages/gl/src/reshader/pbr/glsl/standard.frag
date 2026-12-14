@@ -89,6 +89,12 @@ uniform mat3 environmentTransform;
 #if defined(HAS_SKIN_MAP)
     uniform sampler2D skinTexture;
 #endif
+#if defined(HAS_SKIN_MAP) && defined(HAS_TERRAIN_SWIPE_SKIN)
+    // 【地形卷帘】第二张蒙皮与屏幕空间分割线（见下方 HAS_SKIN_MAP 采样处）
+    uniform sampler2D terrainSwipeSkin;
+    uniform float terrainSwipeSplitX;
+    uniform float terrainSwipeDir;
+#endif
 
 #if defined(ALPHA_MODE) && ALPHA_MODE == 1
     uniform float alphaCutoff;
@@ -510,6 +516,15 @@ void initMaterial() {
     #endif
     #if defined(HAS_SKIN_MAP)
         vec4 skinColorValue = fetchTexture(skinTexture, uv);
+        // 【地形卷帘】分割线一侧改用地形瓦片的第二张蒙皮（terrainSwipeSkin）。
+        // 分割线在屏幕空间，按片元的 FBO 像素坐标与 terrainSwipeSplitX 比较；
+        // terrainSwipeDir = +1 表示卷帘图层在左侧，-1 表示在右侧。
+        // 蒙皮为预乘 alpha 合成结果，用预乘 over 算子叠加，透明区域透出主蒙皮。
+        #ifdef HAS_TERRAIN_SWIPE_SKIN
+            float onTerrainSwipeSide = step(terrainSwipeDir * gl_FragCoord.x, terrainSwipeDir * terrainSwipeSplitX);
+            vec4 terrainSwipeColor = fetchTexture(terrainSwipeSkin, uv);
+            skinColorValue = mix(skinColorValue, terrainSwipeColor + skinColorValue * (1.0 - terrainSwipeColor.a), onTerrainSwipeSide);
+        #endif
         materialUniforms.skinColor = skinColorValue;
     #endif
     #if defined(HAS_COLOR0)

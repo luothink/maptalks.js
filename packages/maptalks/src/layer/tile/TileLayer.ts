@@ -31,9 +31,24 @@ import { type TileLayerCanvasRenderer } from '../../renderer';
 import { Tile } from '../../renderer/layer/tilelayer/TileLayerRendererable';
 import { BBOX, bboxInMask } from '../../core/util/bbox';
 import { MapStateCache } from '../../map/MapStateCache';
+import { mercator01ToSphereVector, sphereVectorToLngLat } from '../../map/Map.Globe';
 
 const DEFAULT_MAXERROR = 1;
 const TEMP_POINT = new Point(0, 0);
+const GLOBE_TMP_VEC: Vector3 = [0, 0, 0];
+const GLOBE_TMP_COORD2 = new Coordinate(0, 0);
+const GLOBE_TMP_COORD3 = new Coordinate(0, 0);
+// globe 瓦片扫描范围的左上/右下两角（_getTiles 的 globe 分支），两角必须各用独立对象，见该方法注释。
+// project() 的 out 接受 Coordinate；_project(pcoord, out) 的 out 类型是 Point，两种不能混用。
+const GLOBE_TILE_PRJ_MIN = new Coordinate(0, 0);
+const GLOBE_TILE_PRJ_MAX = new Coordinate(0, 0);
+const GLOBE_TILE_PMIN = new Point(0, 0);
+const GLOBE_TILE_PMAX = new Point(0, 0);
+// globe 瓦片扫描的中心瓦片（_getPrjCenter 的独立拷贝）
+const GLOBE_TILE_CENTER = new Coordinate(0, 0);
+const GLOBE_TILE_CENTER_OUT = new Point(0, 0);
+// _isTileInGlobeExtent 屏幕空间兜底用的临时点
+const GLOBE_SCREEN_PT = new Point(0, 0);
 
 const MAX_ROOT_NODES = 32;
 
@@ -357,6 +372,12 @@ class TileLayer extends Layer {
     //@internal
     _isPyramidMode() {
         const sr = this._spatialRef || this.getSpatialReference();
+        // globe 投影：金字塔模式按平面视锥递归分割（_splitNode 用 projViewMatrix），
+        // 球面下语义错误 → 退回级联模式（_getCascadeTiles 有 globe 分支）
+        const map = this.getMap && this.getMap();
+        if (map && map._globeTransition > 0 && map._globeTransitionAtZoom && map._globeTransitionAtZoom() > 0) {
+            return false;
+        }
         return !this._disablePyramid && !this._hasOwnSR && this.options['pyramidMode'] && sr && sr.isPyramid();
     }
 
@@ -589,7 +610,35 @@ class TileLayer extends Layer {
     isParentTile(currentTileZoom: number, maxZoom: number, tile: TileNodeType) {
         const stackMinZoom = Math.max(this.getMinZoom(), currentTileZoom - this.options['tileStackStartDepth']);
         const stackMaxZoom = stackMinZoom + this.options['tileStackDepth'];
-        return tile.z >= stackMinZoom && tile.z < stackMaxZoom && tile.z < maxZoom;
+        if (tile.z >= stackMinZoom && tile.z < stackMaxZoom && tile.z < maxZoom) {
+            return true;
+        }
+        // 【最近父级恒包含（默认关闭）】
+        // 上面的区间是 [tileZoom - tileStackStartDepth, tileZoom - tileStackStartDepth
+        // + tileStackDepth)，按上游默认值 7 / 6 计算为 [tileZoom-7, tileZoom-1)，
+        // **开区间不含 tileZoom-1**——最近的父级不在 parents 里，不会被主动请求：
+        // 本级缺失时只能用 z-2 及更粗的祖先垫底，注记层配置
+        // maxBackgroundTileZoomGap=1 时更是没有任何背景。
+        // 瓦片金字塔的父链回退总是从当前层级 - 1 开始。开启后 z-1 恒包含：
+        // 背景更清晰、注记层有回退；但 z-1 节点会进入每帧的请求候选，旋转/倾斜
+        // （视锥大）时数量可观，与本级争抢请求预算——**真机反馈开启后 FPS 明显
+        // 下降，故 GlobalConfig.tileNearestParentAlways 默认 false**。
+        if (GlobalConfig.tileNearestParentAlways === true && tile.z === currentTileZoom - 1 && tile.z < maxZoom) {
+            return true;
+        }
+        // 【§48 最近父级收集（默认开启）】
+        // z-1 恒包含进 parents，但与 tileNearestParentAlways 的区别在于**请求侧**：
+        // 未缓存的 z-1 节点只有在"其某个 z 级子节点在本帧视口网格内且此刻未缓存"
+        // （本级确实缺这一块）时才进入请求候选，且走独立的小预算，不占本级配额；
+        // 本级子节点已全覆盖的 z-1 不请求。已缓存的 z-1 则立即作为背景垫底。
+        // 解决的问题：注记层 maxBackgroundTileZoomGap=1 时 _findParentTile 只查 z-1，
+        // 而 z-1 从不进 parents → 本级缺失处零背景（hole=grid），表现为
+        // 「初始化后注记部分地方没渲染、缩放一下才出来」。
+        // 请求侧筛选见 TileLayerRendererable._getTilesInCurrentFrame 的 parentUnderlay 分支。
+        if (GlobalConfig.tileParentUnderlay !== false && tile.z === currentTileZoom - 1 && tile.z < maxZoom) {
+            return true;
+        }
+        return false;
     }
 
     //@internal
@@ -882,10 +931,33 @@ class TileLayer extends Layer {
         const tileGrids = [];
         let count = 0;
         const minZoom = this.getMinZoom();
+        const tileZoom = isNil(z) ? this._getTileZoom(map.getZoom()) : z;
+        // globe 投影：不做级联（低 zoom 全球可见，级联切分失去意义），单 zoom 带调度
+        if (map._globeTransition > 0 && map._globeTransitionAtZoom && map._globeTransitionAtZoom() > 0) {
+            // 【调度范围】平面 containerExtent 两角经线性反算只能覆盖球心附近一小块，
+            // 球边缘（地平线附近）的瓦片不会进入调度 → 低 zoom 下球渲染不完整。
+            // 改用球面可见经纬度包围盒反推「虚拟容器范围」（按 z 层分辨率构造，
+            // 与 _getTiles 内部的 point 换算口径一致），保证整个可见半球都被扫描。
+            let globeExtent = mapExtent;
+            if (map._globeVisibleContainerExtent) {
+                const sr = this._spatialRef || this.getSpatialReference();
+                const resZ = sr.getResolution(tileZoom);
+                globeExtent = map._globeVisibleContainerExtent(resZ);
+                // 与预加载边距后的平面范围合并（保留交互中的预取语义）
+                globeExtent = globeExtent.combine(mapExtent);
+            }
+            const currentTiles = this._getTiles(tileZoom, globeExtent, 2, parentRenderer);
+            if (currentTiles) {
+                count += currentTiles.tiles.length;
+                tileGrids.push(currentTiles);
+            }
+            return {
+                tileGrids, count
+            };
+        }
         const cascadePitch0 = map.options['cascadePitches'][0];
         const cascadePitch1 = map.options['cascadePitches'][1];
         const visualHeight1 = Math.floor(map._getVisualHeight(cascadePitch1));
-        const tileZoom = isNil(z) ? this._getTileZoom(map.getZoom()) : z;
         this._visitedTiles = new TileHashset();
         if (
             !isNil(z) ||
@@ -1171,7 +1243,9 @@ class TileLayer extends Layer {
             glScale = res / map.getGLRes();
         }
 
-        const repeatWorld = !this._hasOwnSR && this.options['repeatWorld'];
+        const repeatWorld = !this._hasOwnSR && this.options['repeatWorld'] &&
+            // globe 模式禁用世界副本：球面上只有一个世界
+            !(map._globeTransition > 0 && map._globeTransitionAtZoom && map._globeTransitionAtZoom() > 0);
 
         const extent2d = this._convertToExtent2d(containerExtent);
         // const innerExtent2D = this._getInnerExtent(z, containerExtent, extent2d)._add(offset);
@@ -1195,30 +1269,81 @@ class TileLayer extends Layer {
         } else {
             c = this._project(prjCenter, TEMP_POINT1);
         }
+        // globe 投影：上面的 prjCenter 由 containerExtent 中心反算而来，而 globe 分支传入的是
+        // 可能失真的「虚拟容器范围」（高俯仰下膨胀几十倍），中心会偏离真实地图中心。
+        // 直接取地图中心，保证与下方 pmin/pmax（球面可见经纬度包围盒）同一口径。
+        const isGlobeOn = !!(map._globeTransition > 0 && map._globeTransitionAtZoom && map._globeTransitionAtZoom() > 0);
+        if (isGlobeOn && !hasOffset) {
+            // _getPrjCenter() 不接受 out 参数，直接返回地图内部复用的 this._prjCenter；
+            // 拷贝一份再往下传，避免下游误改地图中心。
+            const prjCenter = map._getPrjCenter();
+            GLOBE_TILE_CENTER.set(prjCenter.x, prjCenter.y);
+            c = this._project(GLOBE_TILE_CENTER, GLOBE_TILE_CENTER_OUT);
+        }
 
         const extentScale = map.getGLScale() / map.getGLScale(z);
-        TEMP_POINT2.x = extent2d.xmin * extentScale;
-        TEMP_POINT2.y = extent2d.ymax * extentScale;
-        TEMP_POINT3.x = extent2d.xmax * extentScale;
-        TEMP_POINT3.y = extent2d.ymin * extentScale;
-        const pmin = this._project(map._pointToPrj(TEMP_POINT2._add(offset), z, TEMP_POINT2), TEMP_POINT2);
-        const pmax = this._project(map._pointToPrj(TEMP_POINT3._add(offset), z, TEMP_POINT3), TEMP_POINT3);
+        // globe 投影：扫描范围直接取「球面可见经纬度包围盒」，不经过容器坐标。
+        // 原路径是 containerExtent 两角 → _containerPointToPoint（**带 pitch 的透视反算，非线性**）
+        // → ltTile/rbTile。_globeVisibleContainerExtent 是按「平面反算线性」的假设把经纬度包围盒
+        // 反推成容器矩形的，该假设只在 pitch=0 成立：pitch 71° 时反推出的容器范围会膨胀到屏幕的
+        // 几十倍（-47660,-57117 → 26949,13171），再经非线性反算外推后完全失真，最后只扫出中心
+        // 正下方一行瓦片（17 块 vs 俯视 145 块），屏幕上方大片区域没有任何瓦片可画。
+        let pmin, pmax;
+        if (isGlobeOn && map._globeVisibleLngLatExtent) {
+            const ll = map._globeVisibleLngLatExtent();
+            // 经纬度 → 地图投影坐标 →（_project，与原路径同一口径）→ 图层自身的投影坐标。
+            // getTileIndex 内部自己做 transformation.transform(pCoord, 1)，输入必须是投影坐标（不是 point）。
+            // 【角点约定与原路径一致】pmin 取**左上**(xmin, ymax)、pmax 取**右下**(xmax, ymin)：
+            // 下方 top/bottom 的扫描方向推导依赖「lt 在上、rb 在下」，颠倒后两个方向都被
+            // Math.max(0, …) 截成 0，只剩中心一行瓦片。
+            // 经纬度包围盒 x 跨反经线时（xmin > xmax）_globeVisibleLngLatExtent 已归一为全经度范围。
+            // 【两角必须各用独立的临时对象】_project 在图层无自有 SR 时**原样返回入参**，若两路的
+            // out 共用同一个对象，第二次赋值会覆盖第一次，lt/rb 得到同一个点 → top/left 恒为 0，
+            // 只剩中心往右下的一小块瓦片（实测 z11.5 俯视 44 块，应为 125 块）。
+            pmin = this._project(map.getProjection().project(new Coordinate(ll.xmin, ll.ymax), GLOBE_TILE_PRJ_MIN), GLOBE_TILE_PMIN);
+            pmax = this._project(map.getProjection().project(new Coordinate(ll.xmax, ll.ymin), GLOBE_TILE_PRJ_MAX), GLOBE_TILE_PMAX);
+        } else {
+            TEMP_POINT2.x = extent2d.xmin * extentScale;
+            TEMP_POINT2.y = extent2d.ymax * extentScale;
+            TEMP_POINT3.x = extent2d.xmax * extentScale;
+            TEMP_POINT3.y = extent2d.ymin * extentScale;
+            pmin = this._project(map._pointToPrj(TEMP_POINT2._add(offset), z, TEMP_POINT2), TEMP_POINT2);
+            pmax = this._project(map._pointToPrj(TEMP_POINT3._add(offset), z, TEMP_POINT3), TEMP_POINT3);
+        }
 
         const centerTile = tileConfig.getTileIndex(c, res, repeatWorld);
         const ltTile = tileConfig.getTileIndex(pmin, res, repeatWorld);
         const rbTile = tileConfig.getTileIndex(pmax, res, repeatWorld);
 
-        // Number of tiles around the center tile
-        const top = Math.ceil(Math.abs(centerTile.idy - ltTile.idy)),
-            left = Math.ceil(Math.abs(centerTile.idx - ltTile.idx)),
-            bottom = Math.ceil(Math.abs(centerTile.idy - rbTile.idy)),
+        // globe 投影：球面可见范围的虚拟容器范围可能**跨越中心**（ltTile 在中心下方、
+        // rbTile 在中心上方），此时用 Math.abs 推算 top/bottom 会丢失方向，扫描到错误一侧
+        // （表现为南半球瓦片行完全不被扫描、球体下半部缺失）。
+        // globe 下直接用 ltTile/rbTile 的实际索引范围（带符号）。
+        let top, bottom, left, right;
+        if (isGlobeOn) {
+            // getNeighorTileIndex 的 y = tileY - scale.y * offsetY，即 i 为正 → y 减小。
+            // 因此 i=-top 对应 y 增大（下方），i=+bottom 对应 y 减小（上方）。
+            top = Math.max(0, rbTile.idy - centerTile.idy);      // 向下（y 增大）
+            bottom = Math.max(0, centerTile.idy - ltTile.idy);   // 向上（y 减小）
+            left = Math.max(0, centerTile.idx - ltTile.idx);
+            right = Math.max(0, rbTile.idx - centerTile.idx);
+        } else {
+            // Number of tiles around the center tile
+            top = Math.ceil(Math.abs(centerTile.idy - ltTile.idy));
+            left = Math.ceil(Math.abs(centerTile.idx - ltTile.idx));
+            bottom = Math.ceil(Math.abs(centerTile.idy - rbTile.idy));
             right = Math.ceil(Math.abs(centerTile.idx - rbTile.idx));
+        }
         const allCount = (top + bottom + 1) * (left + right + 1);
         const tileSize = this.getTileSize();
         const renderer = this.getRenderer() || parentRenderer,
             scale = this._getTileConfig().tileSystem.scale;
         const tiles = [], extent = new PointExtent();
         const tilePoint = new Point(0, 0);
+        // globe 投影：球面上一行瓦片的可见性**不是连续区间**（地平线背面、极点附近都会
+        // 造成中间可见两侧不可见、或左侧可见右侧被裁）。下面的「从左往右找到第一块可见
+        // 就跳到最右、再从右往左」双向扫描优化假设连续区间，会漏掉中间/左侧的可见瓦片，
+        // 表现为球体下半部大片缺失（z3 的 y=3 行只调度到中间 3 块）。globe 下改为逐块判定。
         for (let i = -top; i <= bottom; i++) {
             let j = -left;
             let leftVisitEnd = -Infinity;
@@ -1282,6 +1407,24 @@ class TileLayer extends Layer {
                 // if (hasOffset) {
                 //     tileExtent.set(p.x, p.y - height, p.x + width, p.y);
                 // }
+                if (isGlobeOn) {
+                    // globe：逐块判定，不走双向扫描（见上方注释）
+                    if (this._isTileInExtent(frustumMatrix, tileExtent, offset, glScale)) {
+                        const tileRes = this._hasOwnSR ? map._getResolution(z) : res;
+                        if (this._visitedTiles && cascadeLevel === 0) {
+                            this._visitedTiles.add(tileId);
+                        }
+                        if (!tileInfo) {
+                            tileInfo = this.createTileNode(idx.x, idx.y, z, idx.idx, idx.idy, tileRes, 0, null, tileExtent, tileId);
+                        } else {
+                            tileInfo.offset[0] = offset[0];
+                            tileInfo.offset[1] = offset[1];
+                        }
+                        tiles.push(tileInfo);
+                        extent._combine(tileExtent);
+                    }
+                    continue;
+                }
                 if (allCount <= 4 || rightVisitEnd || this._isTileInExtent(frustumMatrix, tileExtent, offset, glScale)) {
                     const tileRes = this._hasOwnSR ? map._getResolution(z) : res;
                     if (this._visitedTiles && cascadeLevel === 0) {
@@ -1535,6 +1678,14 @@ class TileLayer extends Layer {
     _isTileInExtent(frustumMatrix: Matrix4, tileExtent: PointExtent, offset: TileOffsetType, glScale: number) {
         const map = this.getMap();
 
+        // globe 投影：平面 AABB 盒剔除无意义（球面形变在 GPU 完成），改用
+        // 「视锥粗剔除（球面矩阵）+ 地平线平面精确剔除」，按球面瓦片覆盖判定；
+        // TILE_BOX 的 xy 为 mercator 平面坐标，
+        // 球面位置由 _tileCornersToSphere 现场求出。
+        if (map._globeTransition > 0 && map._globeTransitionAtZoom && map._globeTransitionAtZoom() > 0) {
+            return this._isTileInGlobeExtent(tileExtent, offset, glScale);
+        }
+
         let matrix: Matrix4;
         if (frustumMatrix !== map.projViewMatrix) {
             const tileCenter = tileExtent.getCenter(TEMP_POINT6)._sub(offset[0], offset[1])._multi(glScale);
@@ -1554,6 +1705,149 @@ class TileLayer extends Layer {
         TILE_BOX[1][1] = (tileExtent.ymax - offset[1]) * glScale;
         TILE_BOX[1][2] = 0;
         return intersectsBox(matrix, TILE_BOX);
+    }
+
+    /**
+     * globe 投影下的瓦片可见性判定：
+     * 1. 瓦片四角球面点过地平线裁剪平面（背面剔除，按地平线平面判定）；
+     * 2. 通过者再过球面矩阵视锥剔除（防极点边缘误留）。
+     */
+    //@internal
+    _isTileInGlobeExtent(tileExtent: PointExtent, offset: TileOffsetType, glScale: number, _zoom?: number): boolean {
+        const map = this.getMap();
+        const plane = map._globeHorizonPlane;
+        const matrix = map._globeProjViewMatrix;
+        if (!plane || !matrix) {
+            // globe 矩阵尚未就绪，退回平面剔除避免整层消失
+            TILE_BOX[0][0] = (tileExtent.xmin - offset[0]) * glScale;
+            TILE_BOX[0][1] = (tileExtent.ymin - offset[1]) * glScale;
+            TILE_BOX[0][2] = 0;
+            TILE_BOX[1][0] = (tileExtent.xmax - offset[0]) * glScale;
+            TILE_BOX[1][1] = (tileExtent.ymax - offset[1]) * glScale;
+            TILE_BOX[1][2] = 0;
+            return intersectsBox(map.projViewMatrix, TILE_BOX);
+        }
+        const V = GLOBE_TMP_VEC;
+        // 瓦片采样点 → mercator 归一化坐标 [0,1]²：
+        // tileExtent 是 2D point 空间（当前 tile zoom 分辨率下的像素坐标），
+        // 必须经 map._pointToPrj 转成 mercator 投影坐标（米）再归一化，
+        // 不能直接除以 fullExtent 尺寸（point 与 mercator 米差一个分辨率系数）。
+        const fullExtent = map.getFullExtent();
+        const extentWidth = (fullExtent.right - fullExtent.left) || 1;
+        const extentHeight = (fullExtent.top - fullExtent.bottom) || 1;
+        // 【世界副本守卫】球面上只有一个世界：TileConfig._getTileFullIndex 把世界右/下边界
+        // 所在的瓦片索引也计入合法范围（z3 的 x=8、y=8），平面模式下它们在视锥外自然被剔除，
+        // 但 globe 下 x=8 经 mercator 归一化后会绕回 x=0 的经度区间——与 x=0 瓦片在同一位置
+        // 双重绘制，在球体掠射边缘叠成一圈亮边（反经线侧从极到极的锯齿弧）。
+        // 瓦片任一角超出世界范围即剔除（留半像素容差吸收浮点误差）。
+        const prjRes = glScale * map.getGLRes();
+        const prjNW = map._pointToPrjAtRes(TEMP_POINT0.set(tileExtent.xmin, tileExtent.ymax), prjRes, GLOBE_TMP_COORD2);
+        const prjSE = map._pointToPrjAtRes(TEMP_POINT0.set(tileExtent.xmax, tileExtent.ymin), prjRes, GLOBE_TMP_COORD3);
+        const tol = prjRes * 0.5;
+        if (prjNW.x < fullExtent.left - tol || prjSE.x > fullExtent.right + tol ||
+            prjNW.y > fullExtent.top + tol || prjSE.y < fullExtent.bottom - tol) {
+            return false;
+        }
+        // 【必须用 5×5 采样而非仅四角】低 zoom 的瓦片很大（z3 一块跨 45° 经度、
+        // 纬度跨 25°），球面上是显著弯曲的曲面：四角可能全在地平线背面或视口之外，
+        // 而瓦片中部（如跨越赤道/南纬 30° 的部分）明明可见。仅判四角会整块误杀，
+        // 表现为球体下半部大片缺失（y=3/4/5 行瓦片大量漏调度）。
+        const SAMPLES = 5;
+        const samplePts: number[] = [];
+        for (let si = 0; si < SAMPLES; si++) {
+            for (let sj = 0; sj < SAMPLES; sj++) {
+                samplePts.push(
+                    tileExtent.xmin + (tileExtent.xmax - tileExtent.xmin) * si / (SAMPLES - 1),
+                    tileExtent.ymin + (tileExtent.ymax - tileExtent.ymin) * sj / (SAMPLES - 1)
+                );
+            }
+        }
+        // 地平线剔除：顶点着色器在单位球空间用地平线平面裁掉背面半球，
+        // CPU 侧用同一判据（单位球面向量 n·p + d >= 0 为可见侧）
+        let anyVisible = false;
+        for (let i = 0; i < samplePts.length; i += 2) {
+            const prj = map._pointToPrjAtRes(new Point(samplePts[i], samplePts[i + 1]), glScale * map.getGLRes(), GLOBE_TMP_COORD2);
+            const mx = (prj.x - fullExtent.left) / extentWidth;
+            const my = (fullExtent.top - prj.y) / extentHeight;
+            mercator01ToSphereVector(mx, my, 1, 1, V);
+            const d = plane[0] * V[0] + plane[1] * V[1] + plane[2] * V[2] + plane[3];
+            if (d >= 0) {
+                anyVisible = true;
+                break;
+            }
+        }
+        if (!anyVisible) {
+            return false;
+        }
+        // 视锥粗剔除：球面点变换到 NDC，采样点全部在一侧时剔除。
+        // 【输入必须是单位球向量，不能再乘 R】_globeProjViewMatrix 的链末已含 scale(R)
+        // （见 Map._calcGlobeMatrices：顶点着色器输出单位球向量、由矩阵放大到渲染单位）。
+        // 此前这里写成 V * R，经矩阵再放大一次 R → 顶点被放大到 R²（≈7e9），投影到 NDC 后
+        // 几乎全部落在 ±1.2 之外，可见瓦片被整块误杀（z3 下 y≥5 行与 y=3/4 行大半被剔除，
+        // 表现为球体南半球/右下方大片缺失、轮廓呈瓦片状缺口）。
+        let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+        // 是否有采样点落在相机后方（w ≤ 0）。有的话下面的 NDC 包围盒不完整，不能据此放行
+        let anyBehind = false;
+        for (let i = 0; i < samplePts.length; i += 2) {
+            const prj = map._pointToPrjAtRes(new Point(samplePts[i], samplePts[i + 1]), glScale * map.getGLRes(), GLOBE_TMP_COORD2);
+            const mx = (prj.x - fullExtent.left) / extentWidth;
+            const my = (fullExtent.top - prj.y) / extentHeight;
+            mercator01ToSphereVector(mx, my, 1, 1, V);
+            const x = V[0];
+            const y = V[1];
+            const z = V[2];
+            const cw = matrix[3] * x + matrix[7] * y + matrix[11] * z + matrix[15];
+            if (cw <= 0) {
+                // 顶点在相机后方：NDC 无意义，跳过，但记下来（见下方兜底）
+                anyBehind = true;
+                continue;
+            }
+            const cx = (matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12]) / cw;
+            const cy = (matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13]) / cw;
+            if (cx < minX) {
+                minX = cx;
+            }
+            if (cx > maxX) {
+                maxX = cx;
+            }
+            if (cy < minY) {
+                minY = cy;
+            }
+            if (cy > maxY) {
+                maxY = cy;
+            }
+        }
+        if (minX === Infinity || anyBehind) {
+            // 【屏幕空间兜底】有采样点在相机后方时，上面的 NDC 包围盒不完整，不能据此下结论。
+            // 此前这里是「保守保留」：贴地相机 + 高俯仰（z11.5 / pitch 71°）下大量屏幕外瓦片的
+            // 采样点恰好落在相机后方，被跳过后剩下的点看着都在屏内 → 全部放行，调度集从真实
+            // 可见的 251 块膨胀到 1435 块，塞不进容量 ~192 的瓦片缓存，互相驱逐（thrashing），
+            // 一张都加载不完（loaded=0），主线程每帧 800ms+，表现为整页卡死。
+            // 改用球面正投影把采样点投到屏幕像素，任一点落在视口（留 10% 余量）即视为可见。
+            const mapW = map.width || 1, mapH = map.height || 1;
+            const marginX = mapW * 0.1, marginY = mapH * 0.1;
+            for (let i = 0; i < samplePts.length; i += 2) {
+                const prj = map._pointToPrjAtRes(new Point(samplePts[i], samplePts[i + 1]), glScale * map.getGLRes(), GLOBE_TMP_COORD2);
+                const mx = (prj.x - fullExtent.left) / extentWidth;
+                const my = (fullExtent.top - prj.y) / extentHeight;
+                mercator01ToSphereVector(mx, my, 1, 1, V);
+                const lngLat = sphereVectorToLngLat(V, GLOBE_TMP_COORD3);
+                if (!map._sphereCoordToContainerPoint) {
+                    return true;
+                }
+                const sp = map._sphereCoordToContainerPoint(lngLat, GLOBE_SCREEN_PT);
+                if (sp && isFinite(sp.x) && isFinite(sp.y) &&
+                    sp.x > -marginX && sp.x < mapW + marginX &&
+                    sp.y > -marginY && sp.y < mapH + marginY) {
+                    return true;
+                }
+            }
+            return minX === Infinity ? false : !(maxX < -1.2 || minX > 1.2 || maxY < -1.2 || minY > 1.2);
+        }
+        if (maxX < -1.2 || minX > 1.2 || maxY < -1.2 || minY > 1.2) {
+            return false;
+        }
+        return true;
     }
 
     //@internal

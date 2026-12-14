@@ -255,15 +255,19 @@ class TerrainLitPainter extends TerrainPainter {
             if (tileImage.skin) {
                 mesh.material.set('skinTexture', tileImage.skin.color[0]);
             }
+            // 【卷帘】卷帘蒙皮：尚未合成出内容时绑定全透明占位纹理（预乘 over 下
+            // 透明 = 不改变主蒙皮，卷帘侧回退为主蒙皮内容）
+            if (this._swipeSkinEnabled()) {
+                const swipeReady = tileImage.swipeSkin && tileImage.swipeSkinHasContent === true;
+                mesh.material.set('terrainSwipeSkin', swipeReady ? tileImage.swipeSkin.color[0] : this.getEmptySkinTexture());
+            }
             if (tileImage.mask) {
                 const mask = tileImage.mask.color[0];
                 mesh.setUniform('flatMask', mask);
                 mesh.setUniform('maskResolution', [mask.width, mask.height]);
             }
             mesh.setUniform('polygonOpacity', polygonOpacity);
-            // const { skirtOffset, skirtCount } = mesh.properties;
-            // mesh.geometry.setDrawOffset(skirtOffset);
-            // mesh.geometry.setDrawCount(skirtCount);
+            this._updateSkirtDrawRange(mesh, polygonOpacity);
             // 【性能】标记本帧可见 + 幂等加入保留式 scene（替代直接 addMesh）。
             this._addFrameMesh(mesh);
         }

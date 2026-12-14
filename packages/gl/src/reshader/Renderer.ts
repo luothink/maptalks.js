@@ -12,7 +12,8 @@ class Renderer {
         this.device = device;
     }
 
-    render(shader, uniforms: Uniforms, scene: Scene, framebuffer: REGL.Framebuffer) {
+    // scene 可为 null：全屏 quad 类 shader（天空、后处理等）不经过 Scene 直接 draw
+    render(shader: any, uniforms: Uniforms, scene: Scene | null, framebuffer: REGL.Framebuffer) {
         //rendering of large number of lights can be accelarated by clip-space quadtree
         //https://stackoverflow.com/questions/30594511/webgl-fragment-shader-for-multiple-light-sources
 

@@ -204,8 +204,10 @@ fn main(input: VertexInput) -> VertexOutput {
     // vertex.w是裁剪空间W值，等于视图空间深度，在WebGL和WebGPU中计算方式一致
     // 当顶点有高程时，vertex.w小于groundVertex.w，depthRatio<1，挤出偏移量被缩小，线宽与地面线保持一致
     // 不能用cameraToCenterDistance替代groundVertex.w，否则无高程的顶点在倾斜视角下也会被错误缩放
-    let groundVertex = uniforms.projViewModelMatrix * uniforms.positionMatrix * vec4f(position.xy, 0.0, 1.0);
-    let depthRatio = vertex.w / groundVertex.w;
+    // 【渲染提速】由矩阵线性推导 groundVertex.w（与 GLSL line.vert 同步）：
+    // ground = PVM * vec4(position.xy, 0, 1)，与 vertex 只差 z 分量，
+    // ground.w = vertex.w - position.z * PVM[2].w，省掉一次 mat4×vec4。
+    let depthRatio = vertex.w / (vertex.w - position.z * uniforms.projViewModelMatrix[2].w);
 
 #ifdef HAS_STROKE_WIDTH
     let strokeWidth = f32(input.aLineStrokeWidth) / 2.0 * shaderUniforms.layerScale;

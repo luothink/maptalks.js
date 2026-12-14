@@ -319,9 +319,25 @@ class MeshPainter extends Painter {
         // return true;
     }
 
-    startFrame(...args) {
-        this._needPolygonOffset = false;
-        return super.startFrame(...args);
+    // polygonOffset 需求必须在帧与帧之间稳定：它决定本插件（以及 GroupGLLayer 中
+    // 排在其后的图层）的深度偏移。mesh 跨帧保留时 _prepareMesh 只在瓦片新增时执行，
+    // 若每帧无条件重置为 false，结果就会在「本帧有新瓦片」与「没有」之间来回翻转，
+    // 深度偏移逐帧跳变，共面处出现 z-fighting 闪烁。这里按当前场景内容重算。
+    startFrame(context, keepMeshes) {
+        if (!keepMeshes) {
+            this._needPolygonOffset = false;
+        } else {
+            this._needPolygonOffset = false;
+            const meshes = this.scene && this.scene.getMeshes();
+            for (let i = 0, len = meshes ? meshes.length : 0; i < len; i++) {
+                const geometry = meshes[i] && meshes[i].geometry;
+                if (geometry && geometry.properties && geometry.properties.maxAltitude <= 0) {
+                    this._needPolygonOffset = true;
+                    break;
+                }
+            }
+        }
+        return super.startFrame(...arguments);
     }
 
     addMesh(mesh, progress) {
@@ -331,9 +347,12 @@ class MeshPainter extends Painter {
         super.addMesh(...arguments);
     }
 
+    // 仅推进入场动画（mesh 已在 scene 中）：刷新变换、材质与 ssr 标记
     _prepareMesh(mesh, progress) {
         if (progress !== null) {
-            const mat = mesh.localTransform;
+            // 写入新数组而非 mesh.localTransform：后者在 progress 为 null 时与
+            // tileTransform 是同一数组，就地改写会破坏瓦片变换矩阵。
+            const mat = [];
             if (progress === 0) {
                 progress = 0.01;
             }

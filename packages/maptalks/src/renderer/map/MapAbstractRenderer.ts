@@ -73,6 +73,8 @@ class MapAbstractRenderer extends MapRenderer {
     _tops: (EditHandle | EditOutline)[];
     //@internal
     _forceRedraw: boolean;
+    //@internal 地图渲染帧序号（drawLayers 每帧 +1），供图层/插件级「按帧缓存」判定有效性。
+    _drawFrameSeq: number;
     //@internal 缓存的地图视口状态对象（当前帧正在使用的有效快照），用于视图一致性判定。
     // Cached map-view state object (the active snapshot in use this frame) for view-consistency checks.
     _cachedMapView: MapView;
@@ -310,6 +312,10 @@ class MapAbstractRenderer extends MapRenderer {
         if (!needRedraw && !this.map.options['forceRedrawPerFrame']) {
             return false;
         }
+        // 【渲染提速】地图帧序号：同一渲染帧内恒定，供图层/插件级「按帧缓存」
+        // （如 Painter.isVisible）判定缓存是否仍有效，避免依赖不存在的帧标识。
+        this._drawFrameSeq = (this._drawFrameSeq || 0) + 1;
+        (this.map as any)['_drawFrameSeq'] = this._drawFrameSeq;
         this.clearCanvas();
         const map = this.map,
             isInteracting = map.isInteracting(),

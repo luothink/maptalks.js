@@ -40,6 +40,19 @@ const options = {
     'errorScale': 1,
     'hasSkirts': true,
     'colors': [],
+    // 【性能】蒙皮 FBO 分辨率倍率（蒙皮纹理边长 = tileSize × skinScale）。
+    // 蒙皮纹理里绘制的是底图瓦片（256px）与 VT 线要素：skinScale=1 时 512px
+    // 已是底图原始分辨率的 2 倍超采样，继续放大不再携带任何细节。
+    // 真机 A/B（z12.2/pitch66、z13.2/pitch74 截图对照）skinScale 2 与 1 肉眼无差别，
+    // 而 2 会让每块地形瓦片的蒙皮 FBO 从 512² 变为 1024²：
+    //   · 显存 ×4（30 块瓦片约 160MB）；
+    //   · 每次蒙皮合成的像素填充 ×4，VT 蒙皮层也按同尺寸 FBO 绘制；
+    //   · generateMipmap 链长度 +1。
+    // 这是"开启地形后出图变慢"的主要 GPU 负载来源之一。抗摩尔纹依赖 mipmap +
+    // 各向异性过滤（与边长无关），降低 skinScale 不影响。
+    // Skin FBO resolution multiplier. 1 is enough: the skin only contains
+    // basemap tiles (256px) and VT lines, and mipmap + anisotropy (not size)
+    // is what prevents grazing-angle aliasing.
     'skinScale': 1
 };
 
@@ -182,6 +195,23 @@ export default class TerrainLayer extends MaskLayerMixin(maptalks.TileLayer) {
             }
             renderer.setToRedraw();
         }
+    }
+
+    /**
+     * globe 渲染中不调度地形瓦片。
+     *
+     * globe 下地形网格不绘制（GroupGLLayerRenderer 的 globe 守卫整体跳过 draw），瓦片调度却
+     * 照常进行：切到 globe 时平台会飞到 z3，地形层随之加载一批 z0–z4 的低 zoom 瓦片，且每块都
+     * 分配一张蒙皮 mask FBO；切回平面后这些瓦片留在缓存里不释放。
+     * 返回空网格：渲染器 _getTilesInCurrentFrame 拿到空结果即返回，不请求、不建 FBO，
+     * 已有瓦片与缓存原样保留。
+     */
+    getTiles(z, parentLayer) {
+        const map = this.getMap && this.getMap();
+        if (map && map._globeTransition > 0 && map._globeTransitionAtZoom && map._globeTransitionAtZoom() > 0) {
+            return EMPTY_TILE_GRIDS;
+        }
+        return super.getTiles(z, parentLayer);
     }
 
     getSkinTiles(layer) {

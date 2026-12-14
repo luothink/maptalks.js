@@ -1,5 +1,5 @@
 import * as maptalks from 'maptalks';
-import { reshader, vec3, mat4, HighlightUtil, getWGSLSource } from '@maptalks/gl';
+import { reshader, vec3, mat4, HighlightUtil, getWGSLSource, GlobeUtil } from '@maptalks/gl';
 import { getVectorPacker } from '../../../packer/inject';
 import { isFunctionDefinition, interpolated, piecewiseConstant } from '@maptalks/function-type';
 import { extend, copyJSON, isNil, hasOwn, isNumber } from '../Util';
@@ -25,6 +25,18 @@ const ANCHOR_POINT = new maptalks.Point(0, 0);
 const ALTITUDE32 = new Float32Array(1);
 
 const EMPTY_ARRAY = [];
+// globe：per-mesh mercator 参数（globe_vert 中声明的 uGlobeTileMercator）的兜底值。
+// 顶点着色器（line/fill/marker/text.vert）都 #include <globe_vert>，该 uniform
+// 声明即必须供给，否则 regl 生成的 batch 代码会读到 undefined 并抛
+// "Cannot read properties of undefined (reading '0')"，整帧渲染中断。
+// 瓦片路径随后由 PainterPlugin._fillMeshProps 覆盖为真实的瓦片参数；
+// 非瓦片路径（Vector3DLayerRenderer 的 LineStringLayer/PolygonLayer 等，坐标不是
+// 瓦片局部坐标）保持该默认值——transition 为 0 时着色器直接早退，无视觉副作用。
+const GLOBE_TILE_MERCATOR_DEFAULT = [0, 0, 0, 0];
+function getDefaultGlobeTileMercator() {
+    return GLOBE_TILE_MERCATOR_DEFAULT;
+}
+
 const level0Filter = mesh => {
     return mesh.properties.level === 0;
 };
@@ -105,6 +117,24 @@ class Painter {
     }
 
     isVisible() {
+        // 【渲染提速】按帧缓存：结果只取决于 zoom、symbol.visible、visibleFn，
+        // 同一帧内（drawTile 每瓦片每插件各调一次）恒定不变。旧实现每次都遍历
+        // symbols（O(symbol 数)），N 瓦片 × P 插件/帧全是重复计算。
+        // 缓存键用地图帧序号 + zoom + symbol 版本，任一变化即失效。
+        const map = this.getMap();
+        const frameStamp = map && map['_drawFrameSeq'] || 0;
+        const zoom = map ? +map.getZoom().toFixed(5) : 0;
+        const symVer = this._symbolVersion || 0;
+        const c = this._visibleCache;
+        if (c && c.frame === frameStamp && c.zoom === zoom && c.symVer === symVer) {
+            return c.value;
+        }
+        const value = this._computeVisible();
+        this._visibleCache = { frame: frameStamp, zoom, symVer, value };
+        return value;
+    }
+
+    _computeVisible() {
         //TODO visibleFn没有支持多symbol
         // if (this._visibleFn && !this._visibleFn.isFeatureConstant) {
         //     return true;
@@ -333,8 +363,7 @@ class Painter {
             if (!geometries[i]) {
                 continue;
             }
-            // §26: icon（marker.vert 不消费 aTerrainAltitude）terrainVector 直绘时
-            // 跳过地形高程补算，避免不必要的 _updateTerrainAltitude 调用
+            // terrainVector 直绘时补算地形高程（icon/line/text 均经 unpackVTPosition() 消费）
             if (awareOfTerrain && context && context.isRenderingTerrain && this.isTerrainVector() && !this.isIconPainterWithoutTerrainAltitude) {
                 const geometry = geometries[i];
                 const geo = geometry && geometry.geometry;
@@ -351,6 +380,11 @@ class Painter {
         }
         for (let i = 0; i < meshes.length; i++) {
             const mesh = meshes[i];
+            if (!mesh.hasFunctionUniform || !mesh.hasFunctionUniform('uGlobeTileMercator')) {
+                // globe_vert 声明了该 uniform，任何使用它的 shader 都必须收到值，
+                // 否则 regl batch 代码在读取 uniforms 时崩溃（详见模块顶部注释）。
+                mesh.setFunctionUniform('uGlobeTileMercator', getDefaultGlobeTileMercator);
+            }
             const defines = mesh.defines || {};
             if (!defines['POSITION_TYPE_3']) {
                 this.appendWGSLPositionType(mesh, defines);
@@ -399,8 +433,8 @@ class Painter {
         //         return;
         //     }
         // }
-        // §26: icon 直绘不走 aTerrainAltitude 过滤（见 isIconPainterWithoutTerrainAltitude），
-        // 否则 addMesh 会把所有 icon mesh 过滤掉导致地形开启时管点全部消失
+        // isIconPainterWithoutTerrainAltitude：仅当 painter 的 shader 确实不消费 aTerrainAltitude 时才跳过过滤。
+        // icon（marker.vert）会消费它，若误标跳过，icon 的 z 恒为 0 而线带地形高程 → 点线错位（§46）
         const isRenderingTerrainVector = context.isRenderingTerrain && this.isTerrainVector() && !this.isIconPainterWithoutTerrainAltitude;
         const fbo = this.getRenderFBO(context);
         // 内联可见性过滤：全部可见时复用原数组，避免 filter 数组分配
@@ -747,6 +781,13 @@ class Painter {
             this.scene.setMeshes(renderMeshes);
             this._drawCount += this.renderer.render(shader, uniforms, this.scene, this.getRenderFBO(context));
             this.scene.setMeshes(sourceMeshes);
+        } else if (sourceMeshes !== meshes) {
+            // 无 bloom 时的淡入分组：必须把 scene 切到分组子集再绘制。
+            // 否则 renderer.render 画的是完整场景——每个淡入分组都把全部当前级瓦片
+            // 重画一遍（各带不同的 layerOpacity），分组数随瓦片到达逐帧变化，
+            // 开启混合的图层（如半透明 3d-extrusion 白模）会整层明暗跳变/闪烁。
+            this.scene.setMeshes(sourceMeshes);
+            this._drawCount += this.renderer.render(shader, uniforms, this.scene, this.getRenderFBO(context));
         } else {
             this._drawCount += this.renderer.render(shader, uniforms, this.scene, this.getRenderFBO(context));
         }
@@ -849,9 +890,11 @@ class Painter {
             picking.render(this.scene.getMeshes(), uniforms, true);
             let picked = {};
             if (picking.getRenderedMeshes().length) {
+                // globe：用球面相机矩阵重建拾取点（与渲染 morph 的矩阵一致）
+                const isGlobe = GlobeUtil && GlobeUtil.isGlobeRendering(map);
                 picked = picking.pick(x, y, tolerance, uniforms, {
-                    viewMatrix: map.viewMatrix,
-                    projMatrix: map.projMatrix,
+                    viewMatrix: isGlobe && map._globeViewMatrix ? map._globeViewMatrix : map.viewMatrix,
+                    projMatrix: isGlobe && map._globeProjMatrix ? map._globeProjMatrix : map.projMatrix,
                     returnPoint: this.layer.options['pickingPoint'] && this.sceneConfig.pickingPoint !== false,
                     logDepthBufFC: 2.0 / (Math.log(map.cameraFar + 1.0) / Math.LN2)
                 });
@@ -1020,7 +1063,8 @@ class Painter {
             }
         }
 
-
+        // 【渲染提速】symbol 变化使 isVisible 按帧缓存失效
+        this._symbolVersion = (this._symbolVersion || 0) + 1;
         delete this._fnTypeConfigs;
         this.setToRedraw(needRetire);
         return needRefresh;

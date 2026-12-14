@@ -2,8 +2,8 @@ import { now } from '../../core/util';
 import { preventDefault, getEventContainerPoint } from '../../core/util/dom';
 import DragHandler from '../../handler/Drag';
 import Map from '../Map';
-import { type Param } from './CommonType';
 import Point from '../../geo/Point';
+import { type Param } from './CommonType';
 import MapBaseHandler from './MapBaseHandler';
 
 
@@ -29,6 +29,9 @@ class MapDragHandler extends MapBaseHandler {
     _db: number
     //@internal
     private startContainerPoint: Point
+    // globe 球面拖拽：上一帧鼠标位置（versor pan 用）
+    //@internal
+    _globePrevCursor: Point
     // TODO:等待补充Map类型定义
     // target: Map
 
@@ -157,6 +160,21 @@ class MapDragHandler extends MapBaseHandler {
         }
         const map = this.target as Map;
         const p = getEventContainerPoint(map._getActualEvent(param.domEvent), map.getContainer());
+        // globe 投影：用四元数球面拖拽——
+        // 「拖拽开始时抓住的地理点」始终跟随鼠标。此前实现每帧「反算 grabPoint 坐标再
+        // setCenter」，靠近地平线时射线打不到球面会被吸附到地平线最近点，中心突然跳走
+        // （表现为拖拽时球「飘」）。versor 用单次四元数旋转，极点/地平线附近均平滑。
+        if (map._isGlobeInteractive && map._isGlobeInteractive()) {
+            // 抓住的地理点**每帧用当前相机重新反算**（由当前光标与上一帧光标反算），
+            // 而非拖拽开始时缓存——这样纬度补偿
+            // 引起的 zoom 微调会被下一帧自然吸收，不会累积成偏差。
+            const prevCursor = this._globePrevCursor || p;
+            const grabLoc = map._globePanSurfaceLocation(prevCursor);
+            map._globePan(grabLoc, p, prevCursor);
+            this._globePrevCursor = p;
+            map.onMoving(param);
+            return;
+        }
         if (this.startContainerPoint) {
             const offset = p._sub(this.startContainerPoint);
             p.set(map.width / 2 + offset.x, map.height / 2 + offset.y);
@@ -183,8 +201,16 @@ class MapDragHandler extends MapBaseHandler {
         const currentCenter = map._getPrjCenter();
         const dxy = currentCenter.sub(this._startPrjCenter);
 
+        const isGlobe = map._isGlobeInteractive && map._isGlobeInteractive();
+
         this._clear();
 
+        // globe：惯性用平面 prj 差值外推在球面上方向/距离都不对（球会「飘」），
+        // 球面下不做惯性外推，松手即停。
+        if (isGlobe) {
+            map.onMoveEnd(param);
+            return;
+        }
         if (map.options['panAnimation'] && !param.interupted && map._verifyExtent(map._getPrjCenter()) && t < 280 && Math.abs(dy) + Math.abs(dx) > 5) {
             t = 5 * t;
             const dscale = isTouch ? 5 : 2.8;
@@ -282,6 +308,7 @@ class MapDragHandler extends MapBaseHandler {
         delete this.preY;
         delete this.startX;
         delete this.startY;
+        delete this._globePrevCursor;
     }
 }
 

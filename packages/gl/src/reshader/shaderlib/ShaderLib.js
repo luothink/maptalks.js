@@ -40,6 +40,8 @@ import rgbm_frag from './glsl/rgbm.frag';
 
 import mesh_picking_vert from './glsl/mesh_picking.vert';
 
+import globe_vert from './glsl/globe.vert';
+
 
 //Shader Chunks for includes
 const ShaderChunk = {
@@ -87,6 +89,8 @@ const ShaderChunk = {
 
     srgb_frag,
     mesh_picking_vert,
+
+    globe_vert,
 
     rgbm_frag
 };

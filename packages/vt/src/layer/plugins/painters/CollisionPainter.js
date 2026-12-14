@@ -481,13 +481,38 @@ export default class CollisionPainter extends BasicPainter {
         }
     }
 
+    // 【碰撞提速】mesh 级「collision === false 的要素索引」缓存。
+    // 旧实现每个 box 都执行 features[index / 4]——对 lazy painter-feature 容器这是一次
+    // Proxy get 陷阱，会实体化要素包装（proxyFea 复制 + Proxy 创建 + 字符串驻留），
+    // icon/text 密集时碰撞路径成为 CPU 大头。改为首次访问时对 features 扫描一遍，
+    // 结果存成 Uint8Array（按要素索引），之后每 box 只读一次 typed array。
+    _getNoCollisionFlags(mesh) {
+        const props = mesh.geometry.properties;
+        let flags = props['_noCollisionFlags'];
+        if (flags) {
+            return flags;
+        }
+        const features = props.features;
+        const count = features ? features.length : 0;
+        flags = new Uint8Array(count);
+        for (let i = 0; i < count; i++) {
+            const featureItem = features[i];
+            if (featureItem && featureItem.feature && featureItem.feature.collision === false) {
+                flags[i] = 1;
+            }
+        }
+        props['_noCollisionFlags'] = flags;
+        return flags;
+    }
+
     _isAllowOverlap(symbol, mesh, index) {
         if (!this.isEnableCollision()) {
             return true;
         }
-        const features = mesh.geometry.properties.features || [];
-        const featureItem = features[index / 4];
-        if (featureItem && featureItem.feature && featureItem.feature.collision === false) {
+        // 与原实现语义完全一致：先查要素 collision === false，再查 aOverlap/symbol。
+        const featureIndex = index / 4;
+        const flags = this._getNoCollisionFlags(mesh);
+        if (featureIndex < flags.length && flags[featureIndex]) {
             return true;
         }
 

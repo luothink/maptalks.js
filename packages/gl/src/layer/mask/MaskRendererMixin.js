@@ -69,6 +69,31 @@ function hasPlayingVideoMask() {
     return false;
 }
 
+/**
+ * 清除图层的屏幕空间掩膜通道（ExtentPass + mask uniforms + HAS_MASK_EXTENT defines）。
+ *
+ * 以模块级函数提供，供 MaskLayerMixin 直接调用：不要在图层 mixin 里按方法名
+ * `renderer['_clearMask']()` 查找——子渲染器可以定义同名但语义不同的方法
+ * （TerrainLayerRenderer._clearMask 曾用于复位瓦片高度图 FBO），原型链会优先
+ * 命中子类版本，掩膜通道就永不回收，且把掩膜 FBO 清屏误打到当前帧缓冲上。
+ */
+export function clearRendererMask(renderer) {
+    if (!renderer) {
+        return;
+    }
+    renderer['_deleteMaskUniforms']();
+    // clear the cached defines too: meshes that keep HAS_MASK_EXTENT
+    // after the mask textures are disposed would sample stale data.
+    if (renderer['_maskDefines']) {
+        delete renderer['_maskDefines']['HAS_MASK_EXTENT'];
+    }
+    if (renderer['_extentPass']) {
+        renderer['_extentPass'].dispose();
+        delete renderer['_extentPass'];
+    }
+    renderer.setToRedraw();
+}
+
 export default function (Base) {
     return class extends Base {
         setMask(extent, projViewMatrix, ratio, minHeight) {
@@ -138,17 +163,7 @@ export default function (Base) {
         }
 
         _clearMask() {
-            this._deleteMaskUniforms();
-            // clear the cached defines too: meshes that keep HAS_MASK_EXTENT
-            // after the mask textures are disposed would sample stale data.
-            if (this['_maskDefines']) {
-                delete this['_maskDefines']['HAS_MASK_EXTENT'];
-            }
-            if (this._extentPass) {
-                this._extentPass.dispose();
-                delete this._extentPass;
-            }
-            this.setToRedraw();
+            clearRendererMask(this);
         }
 
         _deleteMaskUniforms() {

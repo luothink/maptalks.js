@@ -200,6 +200,10 @@ class TileLayerGLRenderer extends ImageGLRenderable(TileLayerCanvasRenderer) {
     }
 }
 
+// 标记为「标准取图」实现（仅设置 crossOrigin + src，无自定义逻辑），
+// 参与跨图层在途请求共享，见 TileLayerRendererable#loadTile
+(TileLayerGLRenderer.prototype.loadTileImage as any).isStandardTileImageLoader = true;
+
 TileLayer.registerRenderer<typeof TileLayerGLRenderer>('gl', TileLayerGLRenderer);
 
 export default TileLayerGLRenderer;

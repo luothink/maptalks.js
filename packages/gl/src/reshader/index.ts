@@ -45,6 +45,7 @@ export { default as SsrPass } from './shader/SsrPass';
 export { default as QuadShader } from './shader/QuadShader';
 export { default as HeatmapShader } from './shader/HeatmapShader';
 export { default as SkyboxShader } from './skybox/SkyboxShader';
+export { default as GlobeSkyShader } from './globe/GlobeSkyShader';
 export { default as HeatmapDisplayShader } from './shader/HeatmapDisplayShader';
 export { default as WaterShader } from './water/WaterShader';
 export { default as CopyShader } from './shader/CopyShader';

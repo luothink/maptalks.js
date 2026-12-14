@@ -4,6 +4,7 @@ import ShadowProcess from './shadow/ShadowProcess';
 import * as reshader from '../reshader';
 import GroundPainter from './GroundPainter';
 import EnvironmentPainter from './EnvironmentPainter';
+import GlobeSkyPainter from './GlobeSkyPainter';
 import WeatherPainter from './weather/WeatherPainter';
 import PostProcess from './postprocess/PostProcess.js';
 import AnalysisPainter from '../analysis/AnalysisPainter.js';
@@ -23,6 +24,51 @@ const noSsrFilter = m => !m.ssr;
 
 const SSR_STATIC = 1;
 const SSR_IN_ONE_FRAME = 2;
+
+/**
+ * globe 模式下应跳过的图层（平面特化渲染）。
+ *
+ * 【不能按类名判定】生产聚合包经 minify 后类名会被改成单字母（TerrainLayer → go 等），
+ * `constructor.name === 'TerrainLayer'` 在压缩产物里永不命中，守卫形同虚设：
+ * 地形网格每帧照常绘制却套着球面相机矩阵，高俯仰下被拉成整片竖向梳齿。
+ * 改用与压缩无关的判定（按可靠性从高到低）：
+ *  1. 身份：就是本 GroupGLLayer 持有的地形图层实例（getTerrainLayer()）；
+ *  2. JSON type：maptalks.registerJSONType 注册的字符串字面量（TerrainLayer /
+ *     Geo3DTilesLayer），getJSONType 内部按「构造器引用 === 注册类」比对，不受压缩影响；
+ *  3. 实例属性 type（maptalks.three 的 ThreeLayer 在构造器里显式赋 'ThreeLayer'）。
+ */
+const GLOBE_INCOMPATIBLE_JSON_TYPES = {
+    'TerrainLayer': 1,
+    'Geo3DTilesLayer': 1
+};
+
+function isGlobeIncompatibleLayer(layer, groupLayer) {
+    if (!layer) {
+        return false;
+    }
+    if (groupLayer && typeof groupLayer.getTerrainLayer === 'function' && groupLayer.getTerrainLayer() === layer) {
+        return true;
+    }
+    if (typeof layer.getJSONType === 'function') {
+        // getJSONType 对未注册的类会 throw（普通瓦片层多半未注册），必须包住
+        try {
+            if (GLOBE_INCOMPATIBLE_JSON_TYPES[layer.getJSONType()]) {
+                return true;
+            }
+        } catch (e) {
+            // 未注册类型：不是目标图层
+        }
+    }
+    // ThreeLayer：按 mercator 平面坐标布设 three.js 几何并直接消费 map 的
+    // projMatrix/viewMatrix，globe 下这些矩阵是球面相机语义，几何会被投影成
+    // 横跨全屏的错误图元，整体跳过。
+    if (layer.type === 'ThreeLayer') {
+        return true;
+    }
+    // 兜底：按 options 里的类型标记
+    const type = layer.options && layer.options['type'];
+    return type === 'TerrainLayer' || type === '3dtiles';
+}
 
 class GroupGLLayerRenderer extends CanvasCompatible(LayerAbstractRenderer) {
 
@@ -47,10 +93,105 @@ class GroupGLLayerRenderer extends CanvasCompatible(LayerAbstractRenderer) {
         if (this._envPainter) {
             this._envPainter.update();
         }
+        if (this._globeSkyPainter) {
+            this._globeSkyPainter.update();
+        }
         if (this._weatherPainter) {
             this._weatherPainter.update();
         }
         this.setToRedraw();
+    }
+
+    /**
+     * 卷帘裁剪配置变化（GroupGLLayer#setSwipeClip / setSwipeClipPosition 调用）：
+     * 让 GroupGLLayer 整体重绘一次，把新的裁剪矩形应用到子图层上。
+     * Swipe clip changed: repaint the whole group once so child layers pick up
+     * the new clip rect.
+     */
+    updateSwipeClip() {
+        this.setToRedraw();
+    }
+
+    /**
+     * 计算当前帧的卷帘裁剪矩形（设备像素，y 轴以左下角为原点，与 gl.scissor 一致）。
+     * 未开启卷帘、容器尺寸无效或裁剪矩形面积 为 0 时返回 null（表示不裁剪）。
+     *
+     * Compute the swipe clip rect in device pixels (origin at bottom-left, same
+     * as gl.scissor). Returns null when swipe is off / the rect is empty.
+     * @internal
+     */
+    _getSwipeClipRect() {
+        const clip = this.layer['_swipeClip'];
+        if (!clip || !clip.layers || !clip.layers.length) {
+            return null;
+        }
+        const canvas = this.canvas;
+        const width = canvas && canvas.width;
+        const height = canvas && canvas.height;
+        if (!width || !height) {
+            return null;
+        }
+        // 分割线位置按设备像素取整，保证分割线落在物理像素上（不出现半像素缝隙）
+        const x = Math.round(Math.min(1, Math.max(0, clip.position)) * width);
+        if (clip.direction === 'right') {
+            // 画右侧：[x, width]
+            if (x >= width) {
+                return null;
+            }
+            return [x, 0, width - x, height];
+        }
+        // 画左侧：[0, x]
+        if (x <= 0) {
+            return null;
+        }
+        return [0, 0, x, height];
+    }
+
+    /**
+     * 判断子图层是否参与卷帘裁剪（是否在 _swipeClip.layers 里）。
+     * @internal
+     */
+    _isSwipeClipLayer(layer) {
+        const clip = this.layer['_swipeClip'];
+        if (!clip || !clip.layers || !clip.layers.length || !layer) {
+            return false;
+        }
+        return clip.layers.indexOf(layer.getId()) >= 0;
+    }
+
+    /**
+     * 开启 GPU scissor 裁剪。
+     *
+     * 【为什么直接用 raw GL 而不是 regl 的 scissor 属性】regl 给每条 command 维护一份
+     * 「期望状态」，命令开始时把期望值同步到 GL（emitPollState）。引擎里所有 command 都
+     * 没有声明 scissor，期望值恒为 false 且与影子记录一致，因此 regl 永远不会主动发
+     * gl.disable(SCISSOR_TEST)——外部设置的 scissor 会在各 command 之间原样保留。
+     * 反之若把 scissor 做成 regl 属性，一旦某条命令声明过，影子会记住 enable=true，
+     * 之后所有未声明的命令都会被 regl 主动关掉 scissor，卷帘开关前后的行为就不一致。
+     * 因此 scissor 的开/关全部由本方法与 _disableSwipeClip 显式管理，
+     * 并用 try/finally 保证任何异常都不会把 scissor 泄漏到后续绘制。
+     *
+     * Enable the GPU scissor test using raw GL calls (regl-agnostic, see comment).
+     */
+    _enableSwipeClip(rect) {
+        const gl = this.gl;
+        if (!gl || !rect) {
+            return;
+        }
+        gl.enable(gl.SCISSOR_TEST);
+        gl.scissor(rect[0], rect[1], rect[2], rect[3]);
+    }
+
+    /**
+     * 关闭 GPU scissor 裁剪（与 _enableSwipeClip 成对出现）。
+     * Disable the GPU scissor test (paired with _enableSwipeClip).
+     */
+    _disableSwipeClip() {
+        const gl = this.gl;
+        if (!gl) {
+            return;
+        }
+        gl.disable(gl.SCISSOR_TEST);
     }
 
 
@@ -134,7 +275,17 @@ class GroupGLLayerRenderer extends CanvasCompatible(LayerAbstractRenderer) {
             // reset renderTarget before drawing ground and child layers
             this._drawContext.renderTarget = this._getFramebufferTarget();
         }
-        this._envPainter.paint(drawContext);
+        // globe 投影下跳过环境背景（skybox quad）：它用 mercator 平面相机的
+        // projMatrix·viewMatrix 投影全屏背景，而 globe 的图层走球面相机链，两者不匹配，
+        // 平面 skybox 会以不透明方式铺满整屏、盖住球面（表现为切 globe 后整屏白）。
+        // IBL 环境光照仍供 lit 图层使用，只是不绘制背景 quad。
+        if (!this._isGlobeRendering()) {
+            this._envPainter.paint(drawContext);
+        } else if (this._globeSkyPainter) {
+            // globe：改用球面相机的天空绘制器（maptalks 的 sky 配置：天空渐变 + 大气辉光 + 星空）。
+            // 未配置 sceneConfig.sky 时 isEnable 为 false，球外区域维持透出页面背景。
+            this._globeSkyPainter.paint(drawContext);
+        }
         //如果放到图层后画，会出现透明图层下的ground消失的问题，#145
         this.drawGround(true);
         if (!hasRenderTarget) {
@@ -246,20 +397,47 @@ class GroupGLLayerRenderer extends CanvasCompatible(LayerAbstractRenderer) {
         if (isFinalRender) {
             drawContext.isFinalRender = true;
         }
+        // globe 投影：地形与 3dtiles 为平面特化渲染（mercator 平面网格/相机），
+        // 球面下几何语义错误，整个跳过（maptalks 在 globe 下跳过 terrain/3dtiles 的守卫）
+        const globeOn = this._isGlobeRendering();
 
-        this.forEachRenderer((renderer, layer) => {
-            if (!layer.isVisible()) {
-                return;
+        // 卷帘：clipLayers 中的子图层只在分割线一侧绘制（GPU scissor），其余子图层两侧照常绘制。
+        // 【每个图层都显式设置 scissor，不依赖上一图层留下的状态】子图层内部可能用各自的
+        // 状态管理重置 GL（three.js 渲染前会 disable(SCISSOR_TEST) 并重置 scissor box，
+        // regl 在部分路径也会重置），所以被裁剪图层每次绘制前都重新 enable + scissor，
+        // 普通图层每次绘制前都 disable。每图层仅 2 次 GL 调用，开销可忽略。
+        const swipeClipRect = this._getSwipeClipRect();
+        const clipEnabled = !!swipeClipRect;
+        try {
+            this.forEachRenderer((renderer, layer) => {
+                if (!layer || !layer.isVisible()) {
+                    return;
+                }
+                if (globeOn && isGlobeIncompatibleLayer(layer, this.layer)) {
+                    // 被跳过的图层本帧不绘制，其 _toRedraw 标志没人消费（正常是在 draw 开头清零的），
+                    // 会一直挂着：切回平面的瞬间触发一次多余的全量重绘，任何读到它的路径也会被误触发。
+                    // 这里替 draw 把它消费掉。
+                    if (renderer && renderer['_toRedraw']) {
+                        renderer['_toRedraw'] = false;
+                    }
+                    return;
+                }
+                const clipThisLayer = clipEnabled && this._isSwipeClipLayer(layer);
+                if (clipThisLayer) {
+                    this._enableSwipeClip(swipeClipRect);
+                } else if (clipEnabled) {
+                    this._disableSwipeClip();
+                }
+                this.clearStencil(renderer, fbo);
+                renderer[methodName].apply(renderer, args);
+            });
+        } finally {
+            // 循环结束（含子图层抛异常）必须关闭 scissor，否则会泄漏到后续的
+            // 后处理 / 上屏 / 其它 GroupGLLayer，画面被永久裁掉一块
+            if (clipEnabled) {
+                this._disableSwipeClip();
             }
-            // if (mode === 'default' ||
-            //     !renderer.supportRenderMode && (mode === 'fxaa' || mode === 'fxaaAfterTaa') ||
-            //     renderer.supportRenderMode && renderer.supportRenderMode(mode)) {
-            //     this.clearStencil(renderer, fbo);
-            //     renderer[methodName].apply(renderer, args);
-            // }
-            this.clearStencil(renderer, fbo);
-            renderer[methodName].apply(renderer, args);
-        });
+        }
     }
 
     getDepthTexture() {
@@ -447,8 +625,14 @@ class GroupGLLayerRenderer extends CanvasCompatible(LayerAbstractRenderer) {
         if (this.isEnableScanEffect()) {
             return true;
         }
+        // globe 渲染中不向地形渲染器询问重绘需求：globe 下地形的 draw 被整体跳过
+        // （见 _renderInMode 的 isGlobeIncompatibleLayer），它「瓦片在加载 / 蒙皮未完成」的
+        // 重绘请求永远不会被 draw 消费清零。若仍在此处询问，就会每帧都被告知要重绘、
+        // 每帧都不画地形、永远停不下来——画面完全静止却持续以 ~5fps 全量重绘
+        // （实测地形开启后 renders 15 次/3s、掉到 7fps；地形关闭后为 0 次、27fps）。
+        const globeOn = this._isGlobeRendering();
         const terrainLayer = this.layer.getTerrainLayer();
-        if (terrainLayer) {
+        if (terrainLayer && !globeOn) {
             const renderer = terrainLayer.getRenderer();
             if (renderer && renderer.testIfNeedRedraw()) {
                 this._needUpdateSSR = true;
@@ -469,6 +653,10 @@ class GroupGLLayerRenderer extends CanvasCompatible(LayerAbstractRenderer) {
             // layer (labels/skin) would otherwise force a full-scene repaint
             // every frame and tank the idle FPS.
             if (!layer.isVisible()) {
+                continue;
+            }
+            // 同理：globe 下被守卫跳过的平面特化图层本帧不会绘制，其重绘请求同样无人消费
+            if (globeOn && isGlobeIncompatibleLayer(layer, this.layer)) {
                 continue;
             }
             const renderer = layer.getRenderer();
@@ -528,6 +716,9 @@ class GroupGLLayerRenderer extends CanvasCompatible(LayerAbstractRenderer) {
         if (this._envPainter && this._envPainter.isEnable()) {
             return false;
         }
+        if (this._globeSkyPainter && this._globeSkyPainter.isEnable()) {
+            return false;
+        }
         const terrainLayer = this.layer.getTerrainLayer();
         if (terrainLayer) {
             const renderer = terrainLayer.getRenderer();
@@ -567,6 +758,7 @@ class GroupGLLayerRenderer extends CanvasCompatible(LayerAbstractRenderer) {
         const graphics = regl || device;
         this._groundPainter = new GroundPainter(graphics, this.layer);
         this._envPainter = new EnvironmentPainter(graphics, this.layer);
+        this._globeSkyPainter = new GlobeSkyPainter(graphics, this.layer);
         const weatherConfig = this.layer.getWeatherConfig();
         this._weatherPainter = new WeatherPainter(graphics, layer, weatherConfig);
         this._analysisPainter = new AnalysisPainter(graphics, layer);
@@ -721,6 +913,10 @@ class GroupGLLayerRenderer extends CanvasCompatible(LayerAbstractRenderer) {
             this._envPainter.dispose();
             delete this._envPainter;
         }
+        if (this._globeSkyPainter) {
+            this._globeSkyPainter.dispose();
+            delete this._globeSkyPainter;
+        }
         if (this._shadowProcess) {
             this._shadowProcess.dispose();
             delete this._shadowProcess;
@@ -797,7 +993,20 @@ class GroupGLLayerRenderer extends CanvasCompatible(LayerAbstractRenderer) {
         return this._drawContext;
     }
 
+    /**
+     * 当前是否按 globe（球面）渲染。globe 下以下平面特化绘制需跳过：
+     * 环境背景 skybox、ground（见各自方法注释）。
+     */
+    _isGlobeRendering() {
+        const map = this.map || this.layer && this.layer.getMap();
+        return !!(map && map._globeTransition > 0 && map._globeTransitionAtZoom && map._globeTransitionAtZoom() > 0);
+    }
+
     drawGround(forceRender) {
+        // globe 投影下 ground 是平面特化（Plane 贴 mercator 地面），球面下语义错误，跳过
+        if (this._isGlobeRendering()) {
+            return false;
+        }
         const config = this.layer.getGroundConfig();
         if (!config || !config.enable) {
             return false;

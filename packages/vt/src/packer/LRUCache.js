@@ -1,17 +1,17 @@
 /**
- * from mapbox-gl-js
+ * Worker tile data cache
  * A [least-recently-used cache](http://en.wikipedia.org/wiki/Cache_algorithms)
  *
  * 【§22 URL-MVT 量化】
- * 相比旧实现（object + 平行 order 数组，仿旧版 mapbox）的三处修正：
+ * 相比旧实现（object + 平行 order 数组）的三处修正：
  *  1. `get()` 触达（LRU touch）：旧实现 get 不刷新位次，热点条目反而会被
  *     当作"最旧"驱逐（128 条容量下，一次缩放往返产生数百个 url，正在使用的
  *     瓦片字节缓存被挤掉、回程必须重新下载）。改用 Map（迭代序即插入序，
  *     delete+set 移到最新位）后 get 触达为 O(1)，语义与主线程 LRUCache 一致。
  *  2. 字节预算（maxBytes）：旧实现只按条目数驱逐，单条准入上限 2MB 时
  *     理论驻留可达 128×2MB=256MB/worker 且与使用频率无关。加入字节预算后
- *     worker 缓存总量确定有界（默认 64MB，见 Dispatcher），与 mapbox 的
- *     source cache 尺寸预算语义对齐。
+ *     worker 缓存总量确定有界（默认 64MB，见 Dispatcher），
+ *     按字节预算约束缓存驻留量，避免驻留量随使用历史无界增长。
  *  3. 可选 onRemove 回调：驱逐时通知调用方（旧构造函数第二参数被忽略）。
  *
  * 兼容性：保留原有 add/get/has/keys/getAndRemove/remove/reset/clear/

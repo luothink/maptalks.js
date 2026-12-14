@@ -156,6 +156,7 @@ varying float vDiluteScale;
 varying vec3 vVertex;
 
 #include <vt_position_vert>
+#include <globe_vert>
 
 void main() {
     vec3 position = unpackVTPosition();
@@ -169,6 +170,7 @@ void main() {
 
     vec4 pos4 = vec4(position, 1.0);
     vec4 vertex = projViewModelMatrix * positionMatrix * pos4;
+    // vVertex 供片元侧透视 alpha 与 fog 使用（非地形模式）
     if (isRenderingTerrain == 1.0) {
         vVertex = (positionMatrix * pos4).xyz;
     } else {
@@ -179,8 +181,12 @@ void main() {
     // vertex.w是裁剪空间W值，等于视图空间深度，在WebGL和WebGPU中计算方式一致
     // 当顶点有高程时，vertex.w小于groundVertex.w，depthRatio<1，挤出偏移量被缩小，线宽与地面线保持一致
     // 不能用cameraToCenterDistance替代groundVertex.w，否则无高程的顶点在倾斜视角下也会被错误缩放
-    vec4 groundVertex = projViewModelMatrix * positionMatrix * vec4(position.xy, 0.0, 1.0);
-    float depthRatio = vertex.w / groundVertex.w;
+    // 【渲染提速】groundVertex = PVM * vec4(position.xy, 0, 1)，与 vertex 只差 z 分量。
+    // 由矩阵线性：groundVertex.w = vertex.w - position.z * (PVM)[2].w（第三列的 w 分量），
+    // 每顶点省掉一次完整 mat4×vec4（原实现为算 depthRatio 多乘一次）。
+    // positionMatrix 是纯 z 轴平移（altitudeOffset），不改变第三列，故可直接取 projViewModelMatrix 的第三列。
+    float depthRatio = vertex.w / (vertex.w - position.z * projViewModelMatrix[2].w);
+    // 无高程瓦片（aAltitude 全 0）depthRatio 恒为 1，上述计算自然成立，无需额外分支。
 
     #ifdef HAS_STROKE_WIDTH
         float strokeWidth = aLineStrokeWidth / 2.0 * layerScale;
@@ -223,6 +229,11 @@ void main() {
 
     vec4 localVertex = vec4(position + vec3(dist, 0.0) * tileRatio / resScale, 1.0);
     gl_Position = projViewModelMatrix * positionMatrix * localVertex;
+    // globe：以线锚点（未挤出位置）为基准做球面形变，
+    // 挤出偏移量（裁剪空间差值）在形变后的锚点上保持不变，避免线框在球面撕裂。
+    // 放在 dilute 分支之后执行：dilute 会用锚点 vertex 重建 gl_Position，
+    // 若先形变会被覆盖。
+    vec4 globeAnchorFlat = vertex;
 
     // line.vertex.glsl 的亚像素稀释（sub-pixel dilute）：
     // 透视倾斜后，远处线段的挤出量投影到屏幕上的宽度会跌破亚像素，光栅化成断续的虚线。
@@ -280,6 +291,9 @@ void main() {
     //这里可能有z-fighting问题
     float projDistance = gl_Position.w;
     gl_Position.xy += vec2(myLineDx, myLineDy) * 2.0 / canvasSize * projDistance;
+
+    // globe：线锚点球面形变（在 dilute / dx-dy 偏移之后执行，保证形变不被覆盖）
+    gl_Position = globe_morphWithOffset(gl_Position, globeAnchorFlat, position.xy, positionMatrix);
 
     #ifndef PICKING_MODE
         vWidth = vec2(outset * depthRatio, inset * depthRatio);

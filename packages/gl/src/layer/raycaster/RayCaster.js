@@ -67,10 +67,12 @@ export default class RayCaster {
     _testMesh(mesh, ray, map, positions, altitudes, indices, dim, matrix, count) {
         const coordinates = [];
         const glRes = map.getGLRes();
-        for (let j = 0; j < indices.length; j += 3) {
-            if (j > mesh.properties.skirtOffset) {
-                break;
-            }
+        // 地形网格用 skirtOffset 限定只检测地表三角形（跳过裙边）。
+        // 非地形 mesh 上没有该属性：此前 `j > undefined` 恒为 false，会把
+        // 整个网格（含裙边/多余三角形）全部扫一遍，拖慢地形贴合拾取。
+        const skirtOffset = mesh.properties && mesh.properties.skirtOffset;
+        const end = Util.isNumber(skirtOffset) ? Math.min(skirtOffset, indices.length) : indices.length;
+        for (let j = 0; j < end; j += 3) {
             const a = indices[j];
             const b = indices[j + 1];
             const c = indices[j + 2];

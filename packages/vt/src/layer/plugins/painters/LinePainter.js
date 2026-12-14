@@ -1,17 +1,19 @@
 import * as maptalks from 'maptalks';
 import Color from 'color';
 import BasicPainter from './BasicPainter';
-import { reshader, getWGSLSource } from '@maptalks/gl';
+import { reshader, getWGSLSource, GlobeUtil } from '@maptalks/gl';
 import { vec2, mat4 } from '@maptalks/gl';
 import vert from './glsl/line.vert';
 import frag from './glsl/line.frag';
 import pickingVert from './glsl/line.vert';
 import { setUniformFromSymbol, createColorSetter, toUint8ColorInGlobalVar, isNil } from '../Util';
+import { hasKeys } from '../../../common/Util';
 import { prepareFnTypeData, isFnTypeSymbol } from './util/fn_type_util';
 import { createAtlasTexture } from './util/atlas_util';
 import { isFunctionDefinition, piecewiseConstant, interpolated } from '@maptalks/function-type';
 import { limitLineDefinesByDevice } from './util/limit_defines';
 
+const { getGlobeUniformValues, createGlobeModelMatrixUniform } = GlobeUtil;
 const IDENTITY_ARR = mat4.identity([]);
 const TEMP_CANVAS_SIZE = [];
 
@@ -79,9 +81,11 @@ class LinePainter extends BasicPainter {
 
     needToRedraw() {
         const renderer = this.layer && this.layer.getRenderer && this.layer.getRenderer();
-        const tilesInViewCount = renderer && renderer.tilesInView ? Object.keys(renderer.tilesInView).length : 0;
-        const tilesLoadingCount = renderer && renderer.tilesLoading ? Object.keys(renderer.tilesLoading).length : 0;
-        const unstableTileState = tilesLoadingCount > 0 || tilesInViewCount === 0;
+        // 【渲染提速】只需"是否为空"的布尔判断，无需 Object.keys().length 计数
+        // （旧实现每次调用分配两个数组；本方法在静止时每帧每个 line 插件都被轮询）。
+        const hasLoading = !!(renderer && renderer.tilesLoading && hasKeys(renderer.tilesLoading));
+        const hasInView = !!(renderer && renderer.tilesInView && hasKeys(renderer.tilesInView));
+        const unstableTileState = hasLoading || !hasInView;
         if (unstableTileState) {
             return false;
         }
@@ -531,7 +535,8 @@ class LinePainter extends BasicPainter {
                     mat4.multiply(projViewModelMatrix, props['projViewMatrix'], props['modelMatrix']);
                     return projViewModelMatrix;
                 }
-            }
+            },
+            createGlobeModelMatrixUniform()
         );
 
         const isVectorTile = this.layer.isVectorTileLayer;
@@ -648,11 +653,16 @@ class LinePainter extends BasicPainter {
             cameraPosition: map.cameraPosition,
             viewport: isRenderingTerrainSkin && context && context.viewport,
             isRenderingTerrain: +(!!isRenderingTerrainSkin),
-            fogFactor: this.layer.options.fogFactor || 0
+            fogFactor: this.layer.options.fogFactor || 0,
+
             // projMatrix: map.projMatrix,
             // halton: context.jitter || [0, 0],
             // outSize: [this.canvas.width, this.canvas.height],
         };
+        // globe：球面形变 uniforms（transition=0 时着色器 morph 早退）
+
+        Object.assign(uniforms, getGlobeUniformValues(map, context));
+
 
         this.setIncludeUniformValues(uniforms, context);
         return uniforms;

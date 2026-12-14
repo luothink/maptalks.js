@@ -41,7 +41,9 @@ class PBRPainter extends Painter {
 
     addMesh(mesh, progress) {
         if (progress !== null) {
-            const mat = mesh.localTransform;
+            // 写入新数组而非 mesh.localTransform：后者在 progress 为 null 时与
+            // tileTransform 是同一数组，就地改写会破坏瓦片变换矩阵。
+            const mat = [];
             if (progress === 0) {
                 progress = 0.01;
             }

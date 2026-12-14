@@ -35,6 +35,7 @@ export * from './geo/index';
 
 import { Map } from './map/index';
 import { MapStateCache } from './map/MapStateCache';
+export * from './map/Map.Globe';
 Map.VERSION = version;
 export { Map, MapStateCache };
 

@@ -35,6 +35,10 @@ const PARSING_TILE_TIMEOUT_MS = 10000;
 // 会与交互渲染争夺同一帧的预算；（瓦片解析在 worker、主线程只做 GPU 上传），交互帧把预算优先留给渲染，空闲后再全速解析补齐瓦片，
 // 从而避免拖拽/缩放时因单帧解析超时导致掉帧、卡顿。
 const INTERACTION_PARSE_TIME_BUDGET_MS = 3;
+// 【孤儿 pointOnly 条目】最长等待（ms）：pointOnly 先于 partial 到达时暂存，
+// 超过该时长且对应 url 已无在途请求 / partial 缓存 / 解析分片，判定 partial 不会
+// 再到达（请求取消、瓦片淘汰、过期回传被丢弃），由 _expireOrphanPendingPoint 清理。
+const PENDING_POINT_TTL_MS = 10000;
 const EMPTY_ARRAY = [];
 
 /**
@@ -1105,6 +1109,9 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
             if (dropped.url !== url) {
                 delete this._requestingMVT[dropped.url];
             }
+            if (this._pointMergePriority) {
+                delete this._pointMergePriority[dropped.url];
+            }
         }
         if (this._pendingParseSet.has(url)) {
             // 同 url 已排队，用新数据替换旧数据
@@ -1133,6 +1140,7 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
     }
 
     _drainParseQueue() {
+        this._pruneMergedPartials();
         // 每帧重置解析配额：图层配置优先，其次全局 maxTileParsePerFrame。
         // 【性能】交互期间不再放大解析配额，且收紧主线程解析时间预算：
         // 解析是主线程 CPU 工作，交互帧只保留很小的时间片用于解析，
@@ -1174,10 +1182,20 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
             this._processParseBatch(this._parsingTile, timeStart, timeBudget);
         }
         const queue = this._pendingParseQueue;
-        while (queue.length && this._parseBudget > 0 && (performance.now() - timeStart) < timeBudget) {
+        // 【点线同步提速】点要素 pointOnly 已到达但其 partial 仍压在队头之后时，
+        // 允许每帧最多 2 个「点合并等待中」的 partial 突破数量/时间预算先行解析。
+        // 交互期解析预算只有 3ms/帧，若无此通道，当前视口瓦片的图标要排在整条
+        // 队列尾部逐帧消化（秒级延迟）；突破数有硬上限（≤2 片/帧），不会失控。
+        let priorityBoostCount = 0;
+        while (queue.length && this._parseBudget > 0 &&
+            ((performance.now() - timeStart) < timeBudget ||
+                (priorityBoostCount < 2 && this._pointMergePriority && this._pointMergePriority[queue[0].url]))) {
             const { url, err, data } = queue.shift();
             this._pendingParseSet.delete(url);
             this._parseBudget--;
+            if ((performance.now() - timeStart) >= timeBudget) {
+                priorityBoostCount++;
+            }
             this._parseMVTData(url, err, data, timeStart, timeBudget);
         }
     }
@@ -1240,6 +1258,52 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
             this._emptyTileChildren.has(tileId) ||
             !layer || !layer._createChildNode || !tileInfo.extent2d ||
             !isFinite(tileInfo.res) || tileInfo.z + 1 > layer.getMaxZoom()) {
+            return;
+        }
+        // 【请求风暴治理（仅对当前帧真实需要的瓦片补位）】
+        // 子瓦片补位只对"当前帧真实需要的瓦片"有价值：
+        //  1) 仅当空瓦片层级 >= 当前渲染 zoom - 1（视口本级或父级背景）时触发。
+        //     过渡期大量低层级空瓦片（z8/z9）各自拉 4^depth 个子瓦片会指数级放大，
+        //     实测切 2D 后 6 秒仍在加载 179 片（视口仅需 16 片），加载永追不上淘汰，
+        //     直接造成"静止时持续重绘 + 简化图形暂留 + CPU 居高不下"。
+        //  2) 自愈请求受"自愈并发预算"约束：全局同时 in-flight 的自愈瓦片数有上限，
+        //     且视口内常规瓦片加载优先，避免自愈流量挤占真实视口带宽。
+        //  3) 瓦片离开视口（非 current 且不在 tilesInView）时撤销未发出的自愈。
+        const map = this.getMap();
+        if (!map) {
+            return;
+        }
+        const currentZoom = this.getCurrentTileZoom();
+        if (typeof currentZoom === 'number' && tileInfo.z < currentZoom - 1) {
+            return;
+        }
+        if (map.isZooming && map.isZooming()) {
+            // 缩放动画期间不派发自愈：目标层级未定，等缩放结束后由 markTiles 续标时再触发
+            return;
+        }
+        // 自愈并发预算：in-flight 自愈瓦片数上限（视口瓦片数的 1 倍，至少 8，至多 32）
+        const budget = Math.max(8, Math.min(32, (this.tilesInView ? countKeys(this.tilesInView) : 0) || 8));
+        let inflightHeal = 0;
+        const tilesLoading = this.tilesLoading;
+        for (const id in tilesLoading) {
+            if (inflightHeal >= budget) {
+                break;
+            }
+            const loading = tilesLoading[id];
+            if (loading && loading.info && loading.info._emptyOverzoomDepth) {
+                inflightHeal++;
+            }
+        }
+        if (inflightHeal >= budget) {
+            // 预算已满：本次不登记，延迟后重新评估（在途自愈瓦片完成即释放预算）
+            tileInfo._healRetryCount = (tileInfo._healRetryCount || 0) + 1;
+            if (tileInfo._healRetryCount <= 12) {
+                setTimeout(() => {
+                    if (this.layer && this.getMap() && this._isNoDataTile(tileId)) {
+                        this._scheduleEmptyTileChildren(tileInfo);
+                    }
+                }, 600);
+            }
             return;
         }
         // TileLayer.tileInfoCache 只在 _getPyramidTiles 里惰性创建，非金字塔模式下
@@ -1327,17 +1391,41 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
         const counts = super.markTiles();
         if (maptalks.GlobalConfig.vtEmptyTileHeal !== false &&
             this._emptyTileChildren && this._emptyTileChildren.size) {
+            const currentZoom = this.getCurrentTileZoom();
+            const map = this.getMap();
+            const zooming = !!(map && map.isZooming && map.isZooming());
             for (const [parentId, record] of this._emptyTileChildren) {
                 let hasLoadingChild = false;
+                // 【请求风暴治理】父瓦片已离开视口（不在 tilesInView）或层级已
+                // 远低于当前渲染 zoom（缩放后遗留的低层级自愈）时，撤销在途自愈：
+                // 停止为其续标 current，使基类 retireTiles 正常 abort，释放加载槽位
+                // 与带宽给当前视口瓦片。
+                const parentTile = this.tilesInView && this.tilesInView[parentId];
+                const parentInfo = record.nodes && record.nodes[0] ? record.nodes[0] : null;
+                const parentZ = parentInfo ? parentInfo.z - 1 : (parentTile && parentTile.info ? parentTile.info.z : null);
+                const orphan = (!parentTile && !zooming) ||
+                    (typeof currentZoom === 'number' && typeof parentZ === 'number' && parentZ < currentZoom - 1);
                 for (let i = 0; i < record.ids.length; i++) {
                     const loading = this.tilesLoading && this.tilesLoading[record.ids[i]];
                     if (loading) {
-                        this.markCurrent(loading, true);
-                        hasLoadingChild = true;
+                        if (orphan) {
+                            // 撤销：置为非 current，由 retireTiles 在帧末 abort
+                            this.markCurrent(loading, false);
+                        } else {
+                            this.markCurrent(loading, true);
+                            hasLoadingChild = true;
+                        }
                     }
                 }
-                if (!hasLoadingChild && !this._isNoDataTile(parentId)) {
+                if (orphan) {
                     this._emptyTileChildren.delete(parentId);
+                } else if (!hasLoadingChild) {
+                    // 无在途子瓦片的稳态记录：降频复核（每 30 帧），避免每帧对每个
+                    // 记录调用 _isNoDataTile → tileCache.get()（LRU 重排 + 内存估算）。
+                    record.checkCount = (record.checkCount || 0) + 1;
+                    if (record.checkCount % 30 === 0 && !this._isNoDataTile(parentId)) {
+                        this._emptyTileChildren.delete(parentId);
+                    }
                 }
             }
         }
@@ -1809,6 +1897,28 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
         layer.fire('datareceived', { url });
     }
 
+    /**
+     * 【点线同步提速】把与 pointOnly 配对的 partial 待解析条目移到解析队列头。
+     * 背景：worker 两段回传下，线/面随 partial 第一段立即上屏，点要素（icon/text）
+     * 要等第二段 pointOnly。pointOnly 到达时若其 partial 还压在 _pendingParseQueue
+     * 深处（zoom>14 大数据下队列深度几十、按帧预算消化），图标会比线慢几秒——
+     * 这是「图标渲染慢几秒」的主因。将配对 partial 提到队头后，当前视口瓦片的
+     * 图标在 1-2 帧内即可解析合并，与线基本同步出现。
+     */
+    _prioritizeQueuedPartial(url) {
+        if (!this._pointMergePriority) {
+            this._pointMergePriority = {};
+        }
+        this._pointMergePriority[url] = true;
+        const queue = this._pendingParseQueue;
+        for (let i = queue.length - 1; i > 0; i--) {
+            if (queue[i].url === url) {
+                queue.unshift(queue.splice(i, 1)[0]);
+                break;
+            }
+        }
+    }
+
     // 按要素类型拆分回传的第二阶段（pointOnly）合并：把点要素 slot 并入第一阶段
     // （partial）已解析的 data，首个 tile 直接引用该 data，重绘后点要素即时上屏。
     // 若 partial 尚未解析（解析队列挤压），则暂存 _pendingPointData，由
@@ -1816,11 +1926,23 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
     _mergePointData(url, data) {
         if (!data || data.styleCounter !== this._styleCounter) {
             delete this._pendingPointData[url];
+            if (this._pointMergePriority) {
+                delete this._pointMergePriority[url];
+            }
             return;
         }
         const partial = this._partialTileData[url];
         if (!partial) {
+            // 【点线同步提速】partial 尚未收到/尚未解析：登记优先标记并把已入队
+            // 的 partial 提到解析队列头，使该瓦片的图标不必排在整条解析队列尾部。
+            // 【孤儿条目治理】记录入队时刻并挂一次性定时器：若 partial 因请求取消/
+            // 瓦片淘汰/过期回传被丢弃而永不到达，条目没人合并也没人清理
+            // （实测 z11→13.6 缩放后 _pendingPointData 卡 2 个条目 20 秒以上）。
+            // 该状态不触发重绘，静止后 _drainParseQueue 不再执行，帧内的 TTL 清理
+            // 跑不到，因此必须由定时器兜底。
             this._pendingPointData[url] = data;
+            this._prioritizeQueuedPartial(url);
+            setTimeout(() => this._expireOrphanPendingPoint(url, data), PENDING_POINT_TTL_MS);
             return;
         }
         if (partial.parsing) {
@@ -1828,13 +1950,25 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
             // 此时 tileDatas 只收集了已处理的瓦片，立即合并会漏掉后续瓦片。
             // 暂存 _pendingPointData，待 _processTileBatch 全部完成后统一合并。
             this._pendingPointData[url] = data;
+            this._prioritizeQueuedPartial(url);
             // 【修复】确保分片在后续帧持续推进（配合 _processTileBatch
             // 时间预算耗尽的 setToRedraw），避免地图静止时点要素永远滞留暂存。
             this.setToRedraw();
             return;
         }
-        delete this._partialTileData[url];
+        // 【迟到 pointOnly 修复】不再立即删除 partial 条目：glyph/icon 加载慢时
+        // pointOnly 可能晚于 partial 合并数秒才回传，旧实现删除后走 `!partial`
+        // 分支把 pointOnly 永久暂存（同 url 不会再发请求）→ 图标永不渲染
+        // （真机 z11→14 缩放后实测 _pendingPointData 卡 6 个 15 秒不清空）。
+        // 保留条目并标记 merged：mainData/tileDatas 的引用本就由 tileCache
+        // 持有，保留引用无额外内存；迟到的 pointOnly 可直接增量合并。
+        const wasMerged = partial.merged === true;
+        partial.merged = true;
+        partial.mergedAt = Date.now();
         delete this._pendingPointData[url];
+        if (this._pointMergePriority) {
+            delete this._pointMergePriority[url];
+        }
         const mainData = partial.data;
         // 兜底：若 mainData.data/featureData 为 null（极端竞态：deleteTile 已释放
         // 但 _partialTileData 条目仍存），按 pointOnly 数据长度重新初始化为空数组，
@@ -1856,6 +1990,9 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
                 continue;
             }
             mainData.data[i] = pluginData;
+            // 【渲染提速】pluginData 合并缓存失效：data 数组被就地写入点 slot，
+            // drawTile 缓存的合并数组必须重建，否则点要素不会进入绘制循环。
+            delete mainData._pluginData;
             const { isUpdated, layer: parsedLayer } = this._parseTileData(0, i, pluginData, features, mainData.compactStore);
             if (parsedLayer) {
                 layers.push(parsedLayer);
@@ -1947,6 +2084,8 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
                     }
                     copyData.data = copyCompacted;
                 }
+                // 【渲染提速】pluginData 合并缓存失效
+                delete copyData._pluginData;
                 // 同步 layers：copyData 也需要包含点插件图层信息，
                 // 否则 _getFramePlugins(tileData) 不会返回点插件，
                 // drawTile 也无法渲染点要素。
@@ -1970,7 +2109,54 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
                 this._createOneTile(tileInfo, tileData);
             }
         }
+        if (wasMerged) {
+            // 迟到的 pointOnly 已被吸收进已合并瓦片，释放保留的条目
+            delete this._partialTileData[url];
+        }
         this.setToRedraw();
+    }
+
+    // 【迟到 pointOnly 配套】清理已合并但再无 pointOnly 到达的 partial 条目
+    // （纯线/面瓦片或 pointOnly 丢失场景），防止保留的引用长期驻留。
+    // 由 _drainParseQueue 每帧调用，条目字典很小，开销可忽略。
+    _pruneMergedPartials() {
+        const partials = this._partialTileData;
+        if (!partials) {
+            return;
+        }
+        const nowMs = Date.now();
+        for (const url in partials) {
+            const p = partials[url];
+            if (p && p.merged && nowMs - (p.mergedAt || 0) > 60000) {
+                delete partials[url];
+            }
+        }
+    }
+
+    /**
+     * 【孤儿 pointOnly 条目】定时器兜底清理（见 _mergePointData 的 !partial 分支）。
+     * 仅当暂存的仍是同一个数据对象、且对应 url 已无在途请求 / partial 缓存 /
+     * 解析分片时才删除——partial 正常到达并合并后条目已被消费，此处自然空转。
+     */
+    _expireOrphanPendingPoint(url, data) {
+        if (!this.layer || !this._pendingPointData) {
+            return;
+        }
+        if (this._pendingPointData[url] !== data) {
+            return;
+        }
+        const partial = this._partialTileData && this._partialTileData[url];
+        const requesting = this._requestingMVT && this._requestingMVT[url];
+        const parsing = this._parsingTile && this._parsingTile.url === url;
+        if (partial || requesting || parsing) {
+            // partial 仍在途：再等一个周期，由到达后的正常合并消费
+            setTimeout(() => this._expireOrphanPendingPoint(url, data), PENDING_POINT_TTL_MS);
+            return;
+        }
+        delete this._pendingPointData[url];
+        if (this._pointMergePriority) {
+            delete this._pointMergePriority[url];
+        }
     }
 
     _parseTileData(styleType, i, pluginData, features, dataCompactStore) {
@@ -2663,6 +2849,13 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
     }
 
     isEnableTileStencil() {
+        // globe 投影下瓦片边界在球面上形变，矩形 stencil 模板会裁掉球面越界部分，
+        // 必须整体关闭（瓦片重叠由绘制顺序与深度保障）
+        const map = this.getMap();
+        if (map && maptalks.GlobalConfig && maptalks.GlobalConfig.globeProjection !== false &&
+            map._globeTransition > 0 && map._globeTransitionAtZoom && map._globeTransitionAtZoom() > 0) {
+            return false;
+        }
         if (this.layer.options.altitude) {
             return false;
         }
@@ -2847,9 +3040,17 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
         const terrainTileTransform = tileInfo.terrainTransform = tileInfo.terrainTransform || this.calculateTerrainTileMatrix(tilePoint, tileInfo.z, extent);
 
         const parentContext = this._parentContext;
-        const pluginData = [];
-        pushIn(pluginData, tileData.data);
-        pushIn(pluginData, tileData.featureData);
+        // 【渲染提速】pluginData 合并数组缓存在 tileData 上：data + featureData 在
+        // 瓦片生命周期内不变，旧实现每帧每瓦片 new Array + 两次 pushIn 拷贝
+        // （N 瓦片/帧 → N 个短命数组）。只在首次或数组长度变化时重建。
+        const dataLen = tileData.data ? tileData.data.length : 0;
+        const featureLen = tileData.featureData ? tileData.featureData.length : 0;
+        let pluginData = tileData._pluginData;
+        if (!pluginData || pluginData.length !== dataLen + featureLen) {
+            pluginData = tileData._pluginData = [];
+            pushIn(pluginData, tileData.data);
+            pushIn(pluginData, tileData.featureData);
+        }
 
         const plugins = this._getFramePlugins(tileData);
 

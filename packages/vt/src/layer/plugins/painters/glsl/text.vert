@@ -96,6 +96,7 @@ uniform float isRenderingTerrain;
 #endif
 
 #include <vt_position_vert>
+#include <globe_vert>
 
 void main() {
     vec3 position = unpackVTPosition();
@@ -128,6 +129,8 @@ void main() {
 
     gl_Position = projViewModelMatrix * positionMatrix * vec4(position, 1.0);
     float projDistance = gl_Position.w;
+    // globe：锚点的平面裁剪坐标（末尾与球面锚点合成增量）
+    vec4 globeAnchorFlat = projViewModelMatrix * positionMatrix * vec4(position, 1.0);
 
     //预乘w，得到gl_Position在NDC中的坐标值
     // gl_Position /= gl_Position.w;
@@ -194,6 +197,9 @@ void main() {
     }
     gl_Position.xy += vec2(myTextDx, -myTextDy) * 2.0 / canvasSize * projDistance;
     // gl_Position.xy += vec2(1.0, 10.0);
+
+    // globe：把「平面最终位置 − 平面锚点」的裁剪空间增量叠加到球面锚点上
+    gl_Position = globe_morphWithOffset(gl_Position, globeAnchorFlat, position.xy, positionMatrix);
 
     #ifndef PICKING_MODE
         if (isPitchWithMap == 0.0) {

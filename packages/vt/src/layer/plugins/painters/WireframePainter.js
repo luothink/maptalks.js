@@ -69,12 +69,14 @@ class WireframePainter extends Painter {
         if (!mesh.length) {
             return this;
         }
+        // 不能就地改写 mesh.localTransform：progress 为 null 时它与 tileTransform 是同一数组，
+        // 之后若再进入动画分支，fromScaling 会把瓦片变换矩阵本身覆盖掉。
         let mat;
         if (progress !== null) {
             if (progress === 0) {
                 progress = 0.01;
             }
-            mat = mesh[0].localTransform;
+            mat = [];
             SCALE[2] = progress;
             mat4.fromScaling(mat, SCALE);
             mat4.multiply(mat, mesh[0].properties.tileTransform, mat);

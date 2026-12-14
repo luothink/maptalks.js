@@ -114,7 +114,9 @@ Map.include(/** @lends Map.prototype */{
             scale = fromRes / res / startScale,
             startPoint = this._startZoomCoord && this.prjToContainerPoint(this._startZoomCoord, this._startZoomVal);
         const offset = this.getViewPoint();
-        if (!this.isRotating() && startPoint && origin && !startPoint.equals(origin) && scale !== 1) {
+        // globe：球面锚定已在 _globeZoomAround 完成，平面 origin 偏移补偿不适用
+        const isGlobe = this._isGlobeInteractive && this._isGlobeInteractive();
+        if (!isGlobe && !this.isRotating() && startPoint && origin && !startPoint.equals(origin) && scale !== 1) {
             const pitch = this.getPitch();
             // coordinate at origin changed, usually by map.setCenter
             // add origin offset
@@ -171,6 +173,13 @@ Map.include(/** @lends Map.prototype */{
 
     //@internal
     _zoomTo(nextZoom: number, origin?: Point) {
+        // globe 投影：围绕光标缩放走球面路径（按球面锚点计算）。
+        // 平面路径用 _containerPointToPoint + prj offset 锚定，球面下反算不成立，
+        // 表现为滚轮缩放时球往一侧「飘」、光标下的点抓不住。
+        if (origin && this._isGlobeInteractive && this._isGlobeInteractive()) {
+            this._globeZoomAround(nextZoom, origin);
+            return;
+        }
         this._zoomLevel = nextZoom;
         this._calcMatrices();
         if (origin && this._startZoomCoord) {

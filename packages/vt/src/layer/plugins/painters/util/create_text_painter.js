@@ -1,4 +1,4 @@
-import { mat4, vec4, reshader } from '@maptalks/gl';
+import { mat4, vec4, reshader, GlobeUtil } from '@maptalks/gl';
 import {
     setUniformFromSymbol,
     createColorSetter,
@@ -13,6 +13,8 @@ import { isFunctionDefinition, interpolated, piecewiseConstant } from '@maptalks
 import Color from 'color';
 import { getAnchor, getLabelBox } from './get_label_box';
 import { projectPoint } from './projection';
+
+const { createGlobeModelMatrixUniform } = GlobeUtil;
 import { getLabelContent } from './get_label_content';
 import { createAtlasTexture } from './atlas_util';
 import { INVALID_PROJECTED_ANCHOR } from '../../../../common/Constant';
@@ -390,6 +392,7 @@ export function createTextShader(canvas) {
                 return mat4.multiply(projViewModelMatrix, props['projViewMatrix'], props['modelMatrix']);
             }
         },
+        createGlobeModelMatrixUniform(),
         {
             name: 'zoomScale',
             type: 'function',

@@ -574,7 +574,9 @@ export default class VectorPack {
         }
         // const isVector3D = !!this.options.center;
         // maptalks/issues#541, Vector3D 时，因为数据会频繁修改，无法预知最终数量，aPickingId的类型固定为Float32Array，以适用所有情况
-        // const ArrType = isVector3D ? Float32Array : getUnsignedArrayType(maxFeaIndex);
+        // 注：曾评估按瓦片要素数改用 Uint8/Uint16（每顶点省 2~3B），但 WebGL 的 fbo_picking
+        // GLSL 路径仅 WGSL 实现了 PICKING_ID_IS_UINT 分支，picking 编解码正确性无法保证，
+        // 暂不启用，保持 Float32。
         feaIdxValues = ArrayPool.createTypedArray(feaIdxValues, Float32Array);
 
         if (this.options.positionType) {

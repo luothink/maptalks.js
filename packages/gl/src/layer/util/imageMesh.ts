@@ -69,6 +69,46 @@ export function updateImageMeshLocalTransform(mesh, extent2d, offset, scale, til
     mesh.localTransform = localTransform;
 }
 
+// 【栅格平移提速】updateFilter 的帧级缓存。
+// 过滤器选择只取决于地图状态（zoom / dpr / 交互态 / 视图是否变化 / bearing / pitch）
+// 与"缩放或惯性"标志，同一帧内对所有瓦片恒定；旧实现每个瓦片每帧都把这些 map
+// 状态查询与判定重算一遍（视口 80~120 片栅格瓦片 × 每帧）。现按「地图帧序号 + 标志」
+// 缓存一次计算结果，每瓦片只做数值比较。帧序号由 MapAbstractRenderer.drawLayers 每帧递增。
+let filterFrameCache: {
+    frame: number,
+    zoomingOrSettling: boolean,
+    minFilter: number,
+    magFilter: number,
+    resolution: number,
+    mapId: string | number
+} | null = null;
+
+function getFilterFrameInfo(map: maptalks.Map, isZoomingOrSettling?: boolean) {
+    const frame = (map as any)['_drawFrameSeq'] || 0;
+    const flag = !!isZoomingOrSettling;
+    const c = filterFrameCache;
+    if (c && c.mapId === map.id && c.frame === frame && c.zoomingOrSettling === flag) {
+        return c;
+    }
+    const zoom = map.getZoom();
+    const viewChanging = flag ||
+        (map.isInteracting && map.isInteracting()) ||
+        (map.isMoving && map.isMoving()) ||
+        (map.getRenderer() && map.getRenderer().isViewChanged && map.getRenderer().isViewChanged());
+    const info = {
+        frame,
+        zoomingOrSettling: flag,
+        minFilter: getTexMinFilter(map, zoom, isZoomingOrSettling, viewChanging),
+        // 默认 MAG 用线性；仅当视图完全静止 + 1:1 DPR + 无旋转俯仰时用 NEAREST 获得锐利像素
+        magFilter: (!viewChanging && map.getDevicePixelRatio() === 1 && !map.getBearing() && !map.getPitch()) ?
+            WebGLConstants.GL_NEAREST : WebGLConstants.GL_LINEAR,
+        resolution: map.getResolution(),
+        mapId: map.id
+    };
+    filterFrameCache = info;
+    return info;
+}
+
 /**
  * 按当前视图状态和缩放/惯性标志为瓦片 mesh 设置最优的纹理 MIN/MAG 过滤器。
  * Chooses optimal texture MIN/MAG filters for the tile mesh based on the current view state
@@ -80,10 +120,9 @@ export function updateImageMeshLocalTransform(mesh, extent2d, offset, scale, til
  *                             true 时强制使用线性过滤器，避免 NEAREST 产生边缘抖动
  */
 export function updateFilter(mesh: reshader.Mesh, map: maptalks.Map, res: number, isZoomingOrSettling?: boolean) {
-    const cache = maptalks.MapStateCache[map.id];
-    const zoom = cache ? cache.zoom : map.getZoom();
-    const dpr = cache ? cache.devicePixelRatio : map.getDevicePixelRatio();
-    const minFilter = getTexMinFilter(map, zoom, isZoomingOrSettling);
+    const info = getFilterFrameInfo(map, isZoomingOrSettling);
+    const dpr = map.getDevicePixelRatio();
+    const minFilter = info.minFilter;
 
     // 纹理可能已被销毁（dispose 会 delete config，例如纹理池溢出回收），
     // 此时不更新过滤器且不清除 properties.minFilter 缓存，下一帧重试。
@@ -98,7 +137,7 @@ export function updateFilter(mesh: reshader.Mesh, map: maptalks.Map, res: number
             mesh.properties.minFilter = minFilter;
         }
     }
-    const resized = map.getResolution() !== res;
+    const resized = info.resolution !== res;
 
     // keeps a stable filter while the view is moving/zooming/settling,
     // so tiles never flip between LINEAR and NEAREST frame-to-frame (the source
@@ -107,17 +146,13 @@ export function updateFilter(mesh: reshader.Mesh, map: maptalks.Map, res: number
     // 在视图移动/缩放/惯性滑动的过程中保持过滤器稳定，
     // 瓦片不会逐帧在 LINEAR 和 NEAREST 之间切换（这正是缩放时边缘闪烁的根源）。
     // 只有当地图完全静止且视口与瓦片分辨率精确匹配时才使用 NEAREST。
-    const viewChanging = isZoomingOrSettling ||
-        (map.isInteracting && map.isInteracting()) ||
-        (map.isMoving && map.isMoving()) ||
-        (map.getRenderer() && map.getRenderer().isViewChanged && map.getRenderer().isViewChanged());
-    // 默认 MAG 过滤器使用线性采样，缩放/移动态平滑。
+    // （视图是否在变化已并入帧级缓存的 magFilter 判定）
     // Default MAG filter is linear for smooth interpolation during scaling / motion.
-    let magFilter: number = WebGLConstants.GL_LINEAR;
+    let magFilter: number = info.magFilter;
     // 视图静止 + 1:1 DPR + 分辨率无差异 + 无旋转俯仰：切换到 NEAREST 获得锐利像素级瓦片显示。
     // Switch to NEAREST only when view is static, DPR=1, resolution matches, no rotation and no pitch — gives crisp pixel-perfect tiles.
-    if (!viewChanging && dpr === 1 && !resized && !map.getBearing() && !map.getPitch()) {
-        magFilter = WebGLConstants.GL_NEAREST;
+    if (magFilter === WebGLConstants.GL_NEAREST && (dpr !== 1 || resized)) {
+        magFilter = WebGLConstants.GL_LINEAR;
     }
     if (mesh.properties.magFilter !== magFilter) {
         const baseColorTexture = (mesh.material.get('baseColorTexture') as any);
@@ -128,7 +163,7 @@ export function updateFilter(mesh: reshader.Mesh, map: maptalks.Map, res: number
     }
 }
 
-function getTexMinFilter(map: maptalks.Map, zoom: number, isZoomingOrSettling?: boolean) {
+function getTexMinFilter(map: maptalks.Map, zoom: number, isZoomingOrSettling?: boolean, viewChangingKnown?: boolean) {
     // never toggles the raster min filter while the view changes:
     // LINEAR_MIPMAP_LINEAR is kept during pan/zoom/settle so mipmaps smooth out
     // the scaled-up tiles and no filter-state switch happens between frames.
@@ -140,7 +175,8 @@ function getTexMinFilter(map: maptalks.Map, zoom: number, isZoomingOrSettling?: 
     // 避免帧间发生过滤器状态切换。
     // 注意：滚轮缩放不会置位 map._moving（只置位 _zooming），
     // 因此仅靠 map.isMoving() 无法检测缩放过渡——还需检查交互状态和视图变化。
-    const viewChanging = isZoomingOrSettling ||
+    // viewChangingKnown：调用方（getFilterFrameInfo）已算出时直接复用，避免重复查询 map 状态。
+    const viewChanging = viewChangingKnown !== undefined ? viewChangingKnown : !!isZoomingOrSettling ||
         (map.isInteracting && map.isInteracting()) ||
         (map.isMoving && map.isMoving()) ||
         (map.getRenderer() && map.getRenderer().isViewChanged && map.getRenderer().isViewChanged());

@@ -2,6 +2,11 @@ import easing from 'animation-easings';
 import { createFilter } from '@maptalks/feature-filter';
 import VectorTilePlugin from '@maptalks/vt-plugin';
 import Color from 'color';
+import { getTileMercatorParams } from 'maptalks';
+
+// globe：瓦片级 mercator 归一化参数的临时缓冲（per-mesh getter 复用）
+const GLOBE_TILE_MERCATOR_TMP = [0, 0, 0, 0];
+const GLOBE_TILE_MERCATOR_DEFAULT = [0, 0, 0, 0];
 
 const DEFAULT_ANIMATION_DURATION = 800;
 
@@ -21,6 +26,10 @@ const EMPTY_ARRAY = [];
 // 缩放过渡期间（isZooming）仍保留旧 zoom 背景瓦片，不执行以上清理以免画面闪空。
 const STALE_FRAME_LIMIT = 60;
 const MAX_RETAINED_TILE_MESHES = 256;
+// 缩放期间旧 zoom mesh 的层级差清理阈值：与当前目标层级相差 >= 2 级的旧 zoom
+// mesh 连背景注入都不会参与（TileLayerRendererable 的 VT_STALE_ZOOM_GAP_MAX
+// 过滤），保留只会白白增加每帧排序/绘制遍历开销，可安全移除。
+const ZOOM_GAP_MESH_CLEAN = 2;
 // 陈旧 mesh 扫描的帧间隔。相邻帧的"本帧已绘制集合"在相机静止时完全相同、在交互时
 // 也只是缓慢变化，因此每帧全量扫描 frameCache 是重复劳动；按固定帧间隔节流后，
 // 该项开销被摊薄到 1/N，而清理的时效性只滞后至多 N 帧（不可见 mesh，无观感影响）。
@@ -82,15 +91,23 @@ function createPainterPlugin(type, Painter) {
             //无入场动画且非地形矢量时，mesh 跨帧持久保留（仅新增/删除 tile 时更新），
             //避免每帧全量 clear + 重新 addMesh + 排序，显著降低拖动/静止时的 CPU 开销
             const hasAnimation = !!sceneConfig.animation;
-            const isTerrainVector = !!(painter.isTerrainVector && painter.isTerrainVector());
+            // awareOfTerrain 只是图层能力标记：未真正启用地形时（context.isRenderingTerrain 为 false）
+            // 高程不随帧变化，不需要每帧 clear + 全量 addMesh。此前白模图层 awareOfTerrain=true
+            // 让所有帧都走进地形分支，mesh 跨帧保留的优化实际从未生效。
+            const isTerrainVector = !!(painter.isTerrainVector && painter.isTerrainVector() && context && context.isRenderingTerrain);
             this._hasAnimation = hasAnimation;
             this._frameIndex = (this._frameIndex || 0) + 1;
-            if (hasAnimation || isTerrainVector) {
-                //有入场动画或地形矢量时，维持每帧重建 mesh 的旧行为
+            if (isTerrainVector) {
+                //地形矢量时，维持每帧重建 mesh 的旧行为
                 painter.startFrame(context);
                 this._frameCache = {};
                 this._paintedKeys = null;
+                this._animatingTiles = null;
             } else {
+                // 入场动画不再每帧 scene.clear() + 全量重新 addMesh：
+                // 旧实现下任一瓦片当帧未被 paintTile 就会整帧消失（建筑闪断），
+                // 且绘制顺序每帧重排。改为 mesh 跨帧保留，仅对动画未结束的瓦片
+                // 逐帧更新 progress（见 paintTile）。
                 painter.startFrame(context, true);
                 if (!this._frameCache) {
                     this._frameCache = {};
@@ -135,13 +152,27 @@ function createPainterPlugin(type, Painter) {
                     const isMoving = !!(map && map.isMoving && map.isMoving());
                     const isZooming = !!(map && map.isZooming && map.isZooming());
                     const renderer = context.layer && context.layer.getRenderer && context.layer.getRenderer();
-                    const tilesLoadingCount = renderer && renderer.tilesLoading ? Object.keys(renderer.tilesLoading).length : 0;
+                    // 【渲染提速】无分配的非空判断（原 Object.keys().length 每帧每插件分配数组）
+                    const tilesLoading = renderer && renderer.tilesLoading;
+                    let tilesLoadingCount = 0;
+                    if (tilesLoading) {
+                        for (const k in tilesLoading) {
+                            if (tilesLoading[k]) { tilesLoadingCount = 1; break; }
+                        }
+                    }
                     const isStill = !isInteracting && !isMoving && !isZooming && tilesLoadingCount === 0;
                     // 节流扫描：见 STALE_SCAN_FRAME_INTERVAL 的说明。
                     if ((this._frameIndex || 0) % STALE_SCAN_FRAME_INTERVAL === 0) {
                         if (isStill) {
                             this._removeStaleTileMeshes(context, true);
-                        } else if (!isZooming) {
+                        } else if (isZooming) {
+                            // 【FPS/内存】缩放期间也执行有界清理：仅移除与当前目标
+                            // 层级相差 >= ZOOM_GAP_MESH_CLEAN 级、本帧未绘制的旧 zoom
+                            // mesh——这些瓦片连背景注入都不会参与，保留只是增加
+                            // 每帧 scene 遍历/排序/求交开销（zoom>14 大数据下
+                            // 滚轮连缩多级时 mesh 数量膨胀明显）。
+                            this._removeFarZoomTileMeshes(context);
+                        } else {
                             this._removeStaleTileMeshes(context, false);
                         }
                     }
@@ -234,8 +265,53 @@ function createPainterPlugin(type, Painter) {
                     meshesToRemove.push(meshes);
                 }
                 delete frameCache[key];
+                if (this._animatingTiles) {
+                    delete this._animatingTiles[key];
+                }
                 if (this._tileLevels) {
                     delete this._tileLevels[key];
+                }
+            }
+            for (let i = 0; i < meshesToRemove.length; i++) {
+                this.painter.removeMeshFromScene(meshesToRemove[i]);
+            }
+        },
+
+        // 【FPS/内存】缩放期间的有界清理：仅移除与当前目标层级相差
+        // >= ZOOM_GAP_MESH_CLEAN 级、本帧未绘制的旧 zoom mesh（从 scene 移除，
+        // meshCache 保留以便用户缩回该层级时复用）。
+        _removeFarZoomTileMeshes(context) {
+            const frameCache = this._frameCache;
+            const paintedKeys = this._paintedKeys;
+            const meshCache = this._meshCache;
+            if (!frameCache) {
+                return;
+            }
+            const renderer = context && context.layer && context.layer.getRenderer && context.layer.getRenderer();
+            const targetZoom = renderer && renderer.getCurrentTileZoom ? renderer.getCurrentTileZoom() : null;
+            if (targetZoom == null || typeof targetZoom !== 'number' || isNaN(targetZoom)) {
+                return;
+            }
+            const meshesToRemove = [];
+            for (const key in frameCache) {
+                if (paintedKeys && paintedKeys[key]) {
+                    continue;
+                }
+                const meshes = meshCache[key];
+                const tile = meshes && meshes.length && meshes[0].properties && meshes[0].properties.tile;
+                const z = tile && tile.info && tile.info.z;
+                if (z == null || typeof z !== 'number' || isNaN(z)) {
+                    continue;
+                }
+                if (Math.abs(z - targetZoom) >= ZOOM_GAP_MESH_CLEAN) {
+                    meshesToRemove.push(meshes);
+                    delete frameCache[key];
+                    if (this._animatingTiles) {
+                        delete this._animatingTiles[key];
+                    }
+                    if (this._tileLevels) {
+                        delete this._tileLevels[key];
+                    }
                 }
             }
             for (let i = 0; i < meshesToRemove.length; i++) {
@@ -329,6 +405,9 @@ function createPainterPlugin(type, Painter) {
             if (this._frameCache) {
                 // 重新创建的 mesh 需要重新加入场景
                 delete this._frameCache[meshKey];
+            }
+            if (this._animatingTiles) {
+                delete this._animatingTiles[meshKey];
             }
             if (this._tileLevels) {
                 delete this._tileLevels[meshKey];
@@ -449,12 +528,50 @@ function createPainterPlugin(type, Painter) {
                 painter.addMesh(meshes, progress, context);
                 // 记录最近一次绘制该 mesh 的帧号，供陈旧清理（_removeStaleTileMeshes）判断。
                 this._frameCache[key] = this._frameIndex || 0;
+                if (progress !== null) {
+                    // 登记入场动画未结束的瓦片，后续帧只更新它的 progress
+                    if (!this._animatingTiles) {
+                        this._animatingTiles = {};
+                    }
+                    this._animatingTiles[key] = 1;
+                }
+            } else if (this._animatingTiles && this._animatingTiles[key]) {
+                // mesh 已在场景中：仅推进入场动画，不重建场景
+                redraw = this._updateTileAnimation(key, meshes, sceneConfig, context, painter);
             }
 
             return {
                 redraw,
                 retire
             };
+        },
+
+        // 返回 true 表示动画仍在进行、需要继续请求重绘
+        _updateTileAnimation: function (key, meshes, sceneConfig, context, painter) {
+            const map = context.layer && context.layer.getMap && context.layer.getMap();
+            const isInteracting = map && map.isInteracting && map.isInteracting();
+            // 交互期间保持当前高度不动（旧实现会先拉到全高、交互结束后又缩回重长）
+            if (isInteracting) {
+                return true;
+            }
+            let animation = sceneConfig.animation;
+            let progress = null;
+            const duration = context.sceneConfig.animationDuration || DEFAULT_ANIMATION_DURATION;
+            const t = (context.timestamp - meshes._animationTime) / duration;
+            const createTime = meshes[0].properties.createTime;
+            if (meshes._animationTime - createTime < duration && t < 1) {
+                if (animation === true || animation === 1) {
+                    animation = 'linear';
+                }
+                progress = animation === 'linear' ? t : easing(animation, t);
+            }
+            // mesh 已在 scene 中，addMesh 内部去重，这里只借它刷新 progress 对应的变换
+            painter.addMesh(meshes, progress, context);
+            if (progress === null) {
+                delete this._animatingTiles[key];
+                return false;
+            }
+            return true;
         },
 
         _fillMeshProps: function (mesh, tileTransform, timestamp, key, enableTileStencil) {
@@ -480,6 +597,24 @@ function createPainterPlugin(type, Painter) {
                     }
                 });
             }
+            // globe：瓦片级 mercator 归一化参数（per-mesh uniform）。
+            // 顶点着色器用「瓦片原点 + 局部坐标 × 缩放」还原 mercator 坐标，
+            // 避免用世界坐标（量级 1e5）在 float32 下产生边界错位。
+            // EXTENT 必须与 calculateTileMatrix 用的是同一个值（tile.extent，由 worker
+            // 返回的 tileData.extent 决定）。此前读 mesh.properties.tileExtent（从未被赋值，
+            // 实际存在 geometry.properties 上）→ 恒回落硬编码 8192；若数据 EXTENT 为 4096，
+            // 缩放系数差 2 倍，顶点只走到瓦片左上 1/4 → 球面下管网呈块状错位。
+            // 注意：Painter.createMeshes 会先给每个 mesh 挂一个 [0,0,0,0] 的兜底
+            // function-uniform（保证非瓦片路径不崩），因此这里必须无条件覆盖为
+            // 真实的瓦片参数，不能再用 hasFunctionUniform 判断是否已存在。
+            mesh.setFunctionUniform('uGlobeTileMercator', function () {
+                const tile = mesh.properties.tile;
+                if (!tile) {
+                    return GLOBE_TILE_MERCATOR_DEFAULT;
+                }
+                const extent = tile.extent || mesh.properties.tileExtent || 8192;
+                return getTileMercatorParams(tile.x, tile.y, tile.z, extent, GLOBE_TILE_MERCATOR_TMP);
+            });
         },
 
         _fillCommonProps: function (geometry, context) {
@@ -525,6 +660,7 @@ function createPainterPlugin(type, Painter) {
                 }
                 delete this._meshCache;
                 delete this._frameCache;
+                delete this._animatingTiles;
                 delete this._tileLevels;
             }
             return painter.updateSymbol(symbol, all);
@@ -550,6 +686,9 @@ function createPainterPlugin(type, Painter) {
             if (this._frameCache) {
                 delete this._frameCache[key];
             }
+            if (this._animatingTiles) {
+                delete this._animatingTiles[key];
+            }
             if (this._tileLevels) {
                 delete this._tileLevels[key];
             }
@@ -568,6 +707,7 @@ function createPainterPlugin(type, Painter) {
             }
             delete this._meshCache;
             delete this._frameCache;
+            delete this._animatingTiles;
             delete this._tileLevels;
             delete this._disposeQueue;
         },

@@ -1,4 +1,4 @@
-import { vec2, vec3, vec4, mat2, mat4, reshader, quat, getWGSLSource } from '@maptalks/gl';
+import { vec2, vec3, vec4, mat2, mat4, reshader, quat, getWGSLSource, GlobeUtil } from '@maptalks/gl';
 import { interpolated, isFunctionDefinition } from '@maptalks/function-type';
 import CollisionPainter from './CollisionPainter';
 import { extend, isNil } from '../Util';
@@ -20,6 +20,7 @@ import { getVectorPacker } from '../../../packer/inject';
 import { MapStateCache } from 'maptalks';
 
 const { TextUtil, PackUtil, FilterUtil, TEXT_MAX_ANGLE } = getVectorPacker();
+const { getGlobeUniformValues } = GlobeUtil;
 
 const shaderFilter0 = function (mesh) {
     const renderer = this.layer.getRenderer();
@@ -1049,8 +1050,9 @@ export default class TextPainter extends CollisionPainter {
         const cache = MapStateCache[map.id];
         const pitch = cache ? cache.pitch : map.getPitch();
         const bearing = cache ? cache.bearing : map.getBearing();
-        const resolution = cache ? cache.resolution : map.getResolution()
-        return {
+        const resolution = cache ? cache.resolution : map.getResolution();
+
+        const uniforms = {
             layerScale: this.layer.options['styleScale'] || 1,
             mapPitch: pitch * Math.PI / 180,
             mapRotation: bearing * Math.PI / 180,
@@ -1065,10 +1067,20 @@ export default class TextPainter extends CollisionPainter {
             viewport: isRenderingTerrainSkin && context && context.viewport,
             // 过滤 pitchAlignment 为特定值的text，0时不过滤; 1时，过滤掉viewport; 2时，过滤掉map
             textPitchFilter: 0,
-            isRenderingTerrain: +!!isRenderingTerrainSkin
+            isRenderingTerrain: +!!isRenderingTerrainSkin,
+
             // planeMatrix
+
         };
-    }
+
+        // globe：球面形变 uniforms（transition=0 时着色器 morph 早退）
+
+        Object.assign(uniforms, getGlobeUniformValues(map, context));
+
+        return uniforms;
+
+        }
+
 }
 
 // function bytesAlign(attributes) {

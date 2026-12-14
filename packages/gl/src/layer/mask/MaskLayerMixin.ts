@@ -4,6 +4,7 @@ import Mask from "./Mask";
 import { extend } from "../util/util";
 import { MixinConstructor } from "maptalks";
 import { intersectsBox } from 'frustum-intersects';
+import { clearRendererMask } from './MaskRendererMixin';
 
 // const maskLayerEvents = ['shapechange', 'heightrangechange', 'flatheightchange'];
 const COORD_EXTENT = new Coordinate(0, 0);
@@ -13,10 +14,13 @@ function clearMasks() {
     if (!this['_maskList']) {
         return this;
     }
-    this['_maskList'].forEach(mask => {
+    // 先取出再清空列表：mask.remove() 会回调 layer.removeMask(this)，
+    // 若仍在遍历同一个数组，边遍历边 splice 会漏删并错位。
+    const masks = this['_maskList'];
+    this['_maskList'] = [];
+    masks.forEach(mask => {
         mask.remove();
     });
-    this['_maskList'] = [];
     this.updateMaskExtent();
     return this;
 }
@@ -47,6 +51,8 @@ export default function <T extends MixinConstructor>(Base: T) {
         _maskProjViewMatrix: mat4;
         //@internal
         _maskExtentInWorld: [number, number, number, number];
+        //@internal
+        _maskExtentCache: string;
 
         removeMask(masks: undefined | null | any) {
             if (!this['_maskList']) {
@@ -89,6 +95,15 @@ export default function <T extends MixinConstructor>(Base: T) {
             });
             this.updateMaskExtent();
             this['fire']('setmask', { masks });
+            return this;
+        }
+
+        /**
+         * 清除图层的全部掩膜（挖方分析「清除挖方」应调用本方法，而不是塞一个
+         * 远处的占位 mask）。会触发 removemask 并完整回收渲染器的掩膜通道。
+         */
+        clearMasks() {
+            this['removeMask'](null);
             return this;
         }
 
@@ -181,6 +196,35 @@ export default function <T extends MixinConstructor>(Base: T) {
             return { mapExtent, projViewMatrix: pvMatrix };
         }
 
+        /**
+         * 掩膜正射矩阵的缓存键：参与运算的掩膜集合签名 + 掩膜范围坐标。
+         * 参与集合会随视锥变化（不在视野内的 mask 不参与），所以键里必须带可见性，
+         * 否则平移后新进入视野的掩膜会被旧矩阵漏掉。
+         */
+        _maskExtentCacheKey(): string {
+            const masks = this['_maskList'];
+            if (!masks) {
+                return '';
+            }
+            const parts = [];
+            for (let i = 0; i < masks.length; i++) {
+                const mask = masks[i];
+                if (!mask.isVisible()) {
+                    continue;
+                }
+                // 不在视锥内的 mask 不参与 extent 运算（见 getMaskExtent），只给个占位
+                if (mask._mesh && mask.getBBox && !intersectsBox(this['getMap']().projViewMatrix, mask.getBBox())) {
+                    continue;
+                }
+                const extent = mask.getExtent();
+                if (!extent) {
+                    continue;
+                }
+                parts.push([extent.xmin, extent.ymin, extent.xmax, extent.ymax].join(','));
+            }
+            return parts.join('|');
+        }
+
         updateMaskExtent() {
             if (!this['_maskList']) {
                 return;
@@ -191,7 +235,9 @@ export default function <T extends MixinConstructor>(Base: T) {
             }
             const renderer = this['getRenderer']();
             if (renderer && !this['_maskList'].length) {
-                renderer['_clearMask']();
+                // 直接调用渲染器方法：TerrainLayerRenderer 曾用同名的 _clearMask(maskFBO)
+                // 覆盖 mixin 版本，导致掩膜通道永不回收并把白色清屏打到画面上。
+                clearRendererMask(renderer);
                 return;
             }
             if (renderer && !hasVisibleMask.call(this)) {
@@ -204,9 +250,26 @@ export default function <T extends MixinConstructor>(Base: T) {
                 return;
             }
             const { extent, ratio, minHeight } = maskExtent;
+            // 【掩膜抖动修复】旧实现每次都 map.setView(正射视角) 再 setView(原视角)。
+            // updateMaskExtent 由渲染器每帧（getMaskUniforms）调用，于是地图每帧被
+            // 切走再切回两次：视图抖动 → 瓦片调度/蒙皮始终判定"未就绪" →
+            // GroupGLLayer 的底图兜底(_skinIncompleteInFrame)常开 → 平面栅格底图以
+            // opacity=1 整张盖在地形上。开挖深度大于地表高程时，坑底(z<0) 就被
+            // 这张位于 z=0 的平面底图盖住，表现为"坑底贴成了卫星底图"（山区地表高，
+            // 坑底仍在 z=0 之上，故不出问题）。
+            // 现在仅在缓存键变化（掩膜集合/范围/视锥内可见性变化）时重算正射矩阵。
+            const cacheKey = this._maskExtentCacheKey();
+            if (this['_maskExtentCache'] === cacheKey && this['_maskProjViewMatrix'] && this['_maskExtentInWorld']) {
+                if (map.isInteracting && map.isInteracting()) {
+                    // 交互期保底请求重绘，保证蒙皮追得上视图（静止时不空转）。
+                    renderer && renderer.setToRedraw && renderer.setToRedraw();
+                }
+                return;
+            }
             const { projViewMatrix, extentInWorld } = this.updateMask(extent);
             this._maskProjViewMatrix = projViewMatrix;
             this._maskExtentInWorld = extentInWorld;
+            this['_maskExtentCache'] = cacheKey;
             if (renderer) {
                 renderer.setMask(this._maskExtentInWorld, this._maskProjViewMatrix, ratio, minHeight);
             } else {

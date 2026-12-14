@@ -39,6 +39,10 @@ declare module "./Map" {
         getFrustumAltitude(): number;
         updateCenterAltitude();
         //@internal
+        _globeTransition: number;
+        //@internal
+        _calcGlobeMatrices(): void;
+        //@internal
         _queryTerrainByProjCoord(coord: Coordinate): number;
         //@internal
         _hasAltitudeLayer(): boolean;
@@ -724,6 +728,16 @@ Map.include(/** @lends Map.prototype */{
             const farZ = this._getCameraFar(fov, this.getPitch());
             this.cameraFar = farZ;
             this.cameraNear = this.cameraCenterDistance / 20 * this.options['cameraNearScale'];
+
+            // globe 投影：额外计算球面相机矩阵（平面矩阵保持计算，
+            // 因为部分子系统仍按平面消费 projViewMatrix，globe 分支由各 painter 显式切换）。
+            // 【必须在 _getCameraFar 之后】_calcGlobeMatrices 用 cameraCenterDistance 推算球面
+            // 相机距离，而该值在 _getCameraFar 中才赋值；若放在它之前，球面矩阵会用上一帧
+            // 的相机距离——_zoomTo/_globePan 在同一帧内反算屏幕位置时拿到的是旧矩阵，
+            // 表现为围绕光标缩放锚点漂移、拖拽首帧抖动。
+            if (this._globeTransition > 0 && this._calcGlobeMatrices) {
+                this._calcGlobeMatrices();
+            }
             // camera projection matrix
             const projMatrix = this.projMatrix || createMat4();
             const isWebGPU = this.options.renderer === 'gpu';

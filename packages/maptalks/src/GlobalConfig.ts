@@ -454,6 +454,27 @@ const GlobalConfig = {
     zoomOutParentPin: true,
 
     /**
+     * 【大幅缩放防跳变】栅格图层 pin 祖先的最大层级差（仅在 zoomOutParentPin 开启时生效）。
+     *
+     * 背景：LRUCache 的 pin 是"先到先得"，而原判定 z < tileZoom 对所有低层级一视同仁。
+     * z2/z3 这类首屏加载的整图概览瓦片最早进缓存、恒满足条件，把全部 pin 名额占满
+     * （实测 pinnedByZ = {2:10, 3:15}，25/25），真正会被用作背景的 z9~z12 一片都 pin 不上。
+     * 连续快速滚轮跨 3 级放大时，新层级的请求洪峰随即驱逐 z6~z12 共 118 片，
+     * _findParentTile 找不到近邻祖先，只能落到 z5/z7 的超粗层级——放大 2^7 倍后是
+     * 整片糊块，整屏亮度瞬间跳变（实测逐帧 111 → 253.7）。
+     *
+     * maptalks 的背景恒为"最近已加载祖先"（查找命中即停止上溯），
+     * pin 名额同理应优先留给近邻层级。开启后栅格图层只 pin 层级差在 [1, 本值] 内的祖先；
+     * 超出范围的概览瓦片让出名额（LRUCache._isProtected 会重新校验并自动解除 pin）。
+     * 名额竞争按"层级差越小越优先"（LRUCache.setPinCheck 的 priority 回调）：
+     * 名额已满时，近邻祖先会替换掉已 pin 中最远的条目，而不是先到先得。
+     * 仅影响栅格 TileLayer；矢量瓦片图层保持 z < tileZoom 的原判定与先到先得
+     * （其 pin 是为了避免缩小时父级重新走网络 + 重新解析，语义不同）。
+     * 设为 0 或负数回退为不限制层级差。
+     */
+    zoomOutParentPinMaxGap: 3,
+
+    /**
      * Calibrate the vector tile memory accounting after geometry build.
      *
      * The parse-time `_memSize` snapshot charges 512/768 bytes per feature
@@ -590,6 +611,81 @@ const GlobalConfig = {
     panLoadLimitMultiplier: (__preset.panLoadLimitMultiplier as number) || 2.0,
 
     /**
+     * Abort stale in-flight tile requests during pan when the concurrent load
+     * budget is exhausted and pending candidates are still waiting.
+     * Stale requests far outside the viewport (buffered by 2 tile widths)
+     * are aborted immediately, so they no longer occupy the ~6-connection
+     * per-host HTTP pool and current-viewport tiles are not queued
+     * behind them. Only applies to raster tile layers during pan (never
+     * during zoom, where in-flight retention prevents flash regressions).
+     * Default: true.
+     *
+     * 平移期间当并发加载预算耗尽且仍有更高优先级的缺失候选等待时，
+     * 中止已远离视口（含 2 瓦片宽度缓冲）的非当前在途请求。
+     * 远离视口的陈旧请求立即中止：
+     * 旧视口请求不再占用每主机 ~6 条 HTTP 连接，
+     * 当前视口瓦片不会被压在连接池队尾（表现为出图慢、缺块）。
+     * 仅对栅格瓦片层在平移阶段生效（缩放阶段维持请求保留策略，防闪动回归）。
+     * 默认：true。
+     */
+    abortStaleInFlightOnPan: true,
+
+    /**
+     * Keep the previously composited terrain skin while a newly shown skin layer
+     * (e.g. after switching the basemap with terrain enabled) is still loading.
+     * A terrain tile that already has composited content keeps displaying it until
+     * the new layer's skin tiles have all arrived (or failed and fallen back to
+     * parent tiles), then recomposites in one step. Previously the FBO was cleared
+     * on the layer-set change frame, which exposed the white map background for
+     * seconds. Default: true. Set false to restore the immediate-clear behavior.
+     *
+     * 开启地形后切换底图：新显示的 skin 图层（底图）蒙皮仍在加载时，
+     * 保留地形瓦片已有的旧合成内容继续显示；新图层蒙皮全部到齐（或加载
+     * 失败回退父级）后再整体重合成替换。旧实现在图层集合变化帧即清空 FBO，
+     * 该区域会露出白色地图背景数秒。默认：true，置 false 回退旧行为。
+     */
+    terrainSkinStaleHold: true,
+
+    /**
+     * Frame-atomic swap window (ms) after the skin layer set changes with terrain
+     * enabled. Within this window the whole frame keeps the previously composited
+     * skin until every terrain tile that carries old content has its new-layer
+     * skin tiles ready, then swaps in a single frame (no mixed old/new patches).
+     * Tiles still unsettled after the window are replaced individually as they
+     * become ready. Default: 3000. 0 disables the frame-level wait.
+     *
+     * 开启地形且 skin 图层集合变化后的整帧原子替换时限（毫秒）。时限内整帧
+     * 保留旧合成内容，直到所有带旧内容的地形瓦片的新图层蒙皮到齐，再在同一帧
+     * 整体切换（不出现新旧底图逐块混杂）；超时仍未就绪的瓦片在其就绪后逐块
+     * 替换。默认 3000，0 表示不做整帧等待。
+     */
+    terrainSkinAtomicSwapMs: 3000,
+
+    /**
+     * Terrain skin tile request scheduling. Missing skin tiles are collected per
+     * frame and issued sorted by distance to the viewport center (image and label
+     * requests for the same area are issued next to each other), bounded by a
+     * per-layer in-flight budget so priorities can be re-evaluated after pan/zoom.
+     * Default: true. Set false to issue requests immediately while traversing.
+     *
+     * 地形蒙皮瓦片请求调度：每帧收集缺失蒙皮瓦片，按距视口中心由近到远排序后
+     * 发出（同一区域的影像与注记请求相邻，注记不再排在全部影像请求之后），
+     * 并受单图层在途预算约束，平移/缩放后可按新视口重新排序。
+     * 默认：true，置 false 回退为遍历中即时发出。
+     */
+    terrainSkinRequestPriority: true,
+
+    /**
+     * Per-layer in-flight budget for terrain skin tile requests
+     * (max(32, loadingLimit) minus requests already in flight). Default: true.
+     * Set false to issue every collected request in priority order without a cap.
+     *
+     * 地形蒙皮请求的单图层在途预算（max(32, loadingLimit) − 已在途数）。
+     * 默认：true，置 false 则只排序不限量。
+     */
+    terrainSkinRequestBudget: true,
+
+    /**
      * Zoom-out load limit multiplier: during zoom-out operations, the concurrent
      * tile load limit is multiplied by this factor. Zoom-out transitions require
      * loading lower-zoom parent tiles that are often evicted from the LRU cache
@@ -670,10 +766,23 @@ const GlobalConfig = {
      * _renderTerrainMeshSkin 145 次/s）；且蒙皮合成瓶颈在 GPU 绘制队列而非
      * CPU（全轮 CPU 实测仅 5-12ms），帧间间隔是其直接信号。均衡点自动落在
      * ~50% 占空比，高帧率设备不受影响；缩放结束时仍由 renderedZoom 机制
-     * 渐进收敛（与 mapbox-gl"缩放中不重绘瓦片内容"一致）。
+     * 渐进收敛（缩放期间保持已绘制瓦片内容，不逐帧重绘）。
      * 设为 false 回退固定间隔行为（A/B 用）。
      */
     terrainSkinAdaptiveThrottle: true,
+
+    /**
+     * 【性能·缩放容差】缩放进行中，地形瓦片蒙皮 FBO 的 renderedZoom 与当前
+     * zoom 相差不超过该值时不重合成蒙皮。
+     * 背景：VT 蒙皮层 needToRefreshTerrainTileOnZooming() 恒为 true，旧判定是
+     * `renderedZoom !== zoom` 严格不等，缩放中 zoom 每帧都变，于是每个未被节流
+     * 跳过的帧都会把视口内全部地形瓦片的蒙皮 FBO 整体重合成（真机：缩放 12 个
+     * 渲染帧 52 次合成，单帧 840~860ms，JS 仅 3~11ms，停顿全在 GPU 像素填充）。
+     * 蒙皮纹理由地形网格按 UV 采样，0.25 级（约 19% 尺度）以内的差异 GPU 双线性
+     * 采样与重画的结果肉眼不可辨。容差仅在 isZooming 期间生效，缩放结束后仍按
+     * 原逻辑补一次清晰图。设为 0 恢复严格不等（A/B 用）。
+     */
+    terrainSkinZoomEpsilon: 0.25,
 
     /**
      * §25 蒙皮图层集合变化同步：显隐/切换管网 VT 层或底图时，
@@ -721,28 +830,29 @@ const GlobalConfig = {
     /**
      * §26 兜底：让 markerPitchAlignment:'map' 的 icon 在地形开启时不再只画进
      * terrain skin FBO（该纹理经地形网格合成后管点可能整体不可见），改为与文字
-     * 一致的 terrainVector 屏幕直绘路径，保证管点样式可见。icon 的 marker.vert
-     * 不消费 aTerrainAltitude，故直绘时跳过地形高程属性过滤。
+     * 一致的 terrainVector 屏幕直绘路径，保证管点样式可见。
+     * 该路径下 marker.vert 经 unpackVTPosition() 消费 aTerrainAltitude，icon 会按
+     * 地形高程抬升（§46：此前误跳过高程补算导致倾斜/旋转时点线错位）。
      * 设为 false 回到「只进蒙皮」的旧路径（配合 terrainSkinIconFix 做 A/B）。
      */
     terrainIconDirect: true,
 
     /**
-     * §24 对标 mapbox/maplibre 的 raster-fade-duration：
+     * §24 新瓦片在缩放期间按 fadeDuration 逐瓦片淡入：
      * 缩放进行中不再强制关闭逐瓦片淡入（原 _drawTiles 在 isZoomingOrSettling
      * 期间把 layer.options.fadeAnimation 置 false，新瓦片直接全不透明上屏，
      * 放大时表现为"啪"地跳变）。开启后新瓦片以 fadeDuration(默认 300ms)
      * 与其最近已加载父级纹理做片元级 mix(parent, child, progress) 交叉淡入，
-     * 与 mapbox draw_raster 的 u_fade_t 一致；背景层 settle 期仍保持旧抑制。
+     * 淡入进度由时间单调递增；背景层 settle 期仍保持旧抑制。
      * 无父级纹理可用时本帧按不透明处理，避免旧"前景 alpha 爬坡 + 背景
      * alpha 衰减"的双重混合闪烁。设为 false 完全回退旧行为（A/B 用）。
      */
     tileFadeOnZoom: true,
 
     /**
-     * §24 瓦片消费帧时间预算（毫秒，对标 mapbox pauseable_placement 的
-     * COLLISION_TIME_BUDGET_MS）：_consumeTileQueue 每帧除 maxTilesPerFrame
-     * 条数上限外，再按实际耗时截断，剩余瓦片留到下一帧并 setToRedraw 续跑。
+     * §24 瓦片消费帧时间预算（毫秒）：_consumeTileQueue 每帧除
+     * maxTilesPerFrame 条数上限外，再按实际耗时截断，剩余瓦片留到下一帧并
+     * setToRedraw 续跑。
      * 放大瞬间 2 张栅格图层可在数帧内到达 190+ 瓦片，逐帧全量消费会把
      * createImageBitmap / texImage2D / mesh 创建压进同一帧造成 FPS 掉到个位数。
      * 0 = 关闭（只按条数预算）。
@@ -752,8 +862,8 @@ const GlobalConfig = {
     /**
      * §24 背景瓦片（父级级联 / stale 快照 / childTiles / crossfade 父级）
      * 相对当前 tileZoom 允许的最大层级差，0 = 不限制（旧行为）。
-     * mapbox 只保留"最近已加载父级"用于交叉淡入，更深祖先用 _coveredTiles
-     * 标记后不单独绘制；maptalks 原先把 cascadeTiles 生成的整条祖先链
+     * 仅保留"最近已加载父级"用于交叉淡入，更深祖先不单独绘制；
+     * maptalks 原先把 cascadeTiles 生成的整条祖先链
      * （真机 z5..z17，gap 最大 7）全部作为独立 mesh 画出来，放大 12→18.6
      * 时 z12 注记瓦片被拉伸 2^6 倍变成巨幅模糊字。
      * 图层可用 options.maxBackgroundTileZoomGap 单独覆盖（注记层建议 1）。
@@ -761,8 +871,8 @@ const GlobalConfig = {
     maxBackgroundTileZoomGap: 0,
 
     /**
-     * §25 淡入会话单调化（对标 mapbox 的单调 `u_fade_t` + `_coveredTiles`
-     * 父子瓦片共存到 fade 结束）：缩放/平移过渡边界（isZoomingOrSettling
+     * §25 淡入会话单调化（淡入进度只增不减，父子瓦片共存到 fade 结束）：
+     * 缩放/平移过渡边界（isZoomingOrSettling
      * 由 true→false）与 suppressFadeAnimation 抑制期结束时，旧实现会让正在
      * 淡入的瓦片 alpha 从 1 掉回 `rawFadeProgress`（真机 A/B 抓到
      * op 1→0 / 1→0.001 的黑闪），并逐帧重解析 crossFade 父级导致
@@ -773,6 +883,150 @@ const GlobalConfig = {
      * 双 pass 时降级为不透明上屏而非半透明。设为 false 完全回退 §24 行为。
      */
     tileFadeMonotonic: true,
+
+    /**
+     * 栅格瓦片「跨图层在途请求共享」（同一瓦片地址在引擎内只保留一份请求）。
+     * 底图层与注记层配置同一 urlTemplate 时，同一 URL
+     * 在同一帧内只发一次请求，各图层各自解码出位图；单个图层取消加载不影响
+     * 其它图层仍在使用的请求。只对标准 Image 取图路径（WebGL 渲染器）生效，
+     * 覆写 loadTileImage 自行取图的渲染器不参与。设为 false 回退为各图层独立请求。
+     */
+    tileRequestSharing: true,
+
+    /**
+     * 栅格瓦片「父级回退请求」的最大层级深度（限制向祖先回溯的层级数）。
+     *
+     * 背景：图层的 getTiles() 会沿祖先链生成 parents（如 z11 视口带出 z10…z0 整条链）。
+     * 旧实现对未缓存的祖先**不论层级差一律发起请求**。实测 water-infra-3d-gis 在
+     * z11 静止时，z4/z5/z6 的祖先瓦片被反复请求（服务端对这些层级不返回数据），
+     * 失败 → 重新入队 → 再失败的死循环：5 个瓦片每秒 loadTile 约 150 次，
+     * tilesLoading 永不清空 → testIfNeedRedraw 恒真 → 画面完全静止仍持续重绘，
+     * 并为这些"加载中"的瓦片每帧额外绘制 32 片父级背景。
+     *
+     * 现在把两类用途分开：
+     *  - **已缓存**的祖先：任何层级都可直接作为背景绘制（零成本，防缩放露白）；
+     *  - **未缓存**的祖先：仅当层级差 <= 本值时才发请求（默认 2，即 z11 视口最多
+     *    请求 z9/z10），更深的祖先不再请求——它们覆盖范围巨大、加载慢，
+     *    对当前视口的边际价值极低。
+     * 设为 0 表示不限制（回退旧行为）。
+     */
+    tileParentRequestMaxZoomGap: 2,
+
+    /**
+     * 【瓦片过渡】栅格 TileLayer 缩放/加载过程的背景回退收敛。
+     * 背景：用户反馈缩放和加载中有白块跳变，过渡不够自然。
+     * 逐帧量化（z13→14 放大、缩小、跳转新区域）定位到的结构性差异与本轮取舍：
+     *
+     * 1. tileNearestAncestorFallback（默认 true，保留）——parents 收敛为"最近祖先"。
+     *    layer.getTiles() 的金字塔把四叉树细分路径上**每一层中间节点**都收进
+     *    parents（实测 z14 视口 12 片背景散布 z7~z12 六个层级叠画；本级 15 片已
+     *    全覆盖时仍在画）。这里收敛为每个缺失的理想瓦片只取一个最近已加载祖先，
+     *    "最精细者胜、粗者只填空洞"。见 TileLayerRendererable._selectNearestAncestors。
+     *    纯 CPU 判断（实测 0.06~0.08ms/次），且**减少**每帧绘制数，对性能是正收益。
+     *
+     * 2. tileNearestParentAlways（默认 false）——最近父级（z-1）恒包含进 parents。
+     *    上游 isParentTile 的层级区间是 [tileZoom-7, tileZoom-1)，开区间不含 z-1，
+     *    最近父级永不被请求：本级缺失时只能用 z-2 及更粗的祖先垫底；注记层配
+     *    maxBackgroundTileZoomGap=1 时更是没有任何背景（实测 par:0）。
+     *    开启后背景更清晰、注记层有回退，但 z-1 节点会进入每帧的请求候选，
+     *    旋转/倾斜（视锥大）时数量可观，与本级争抢请求预算。**真机反馈开启后
+     *    FPS 明显下降，故默认关闭**；需要更平滑背景的图层可按需置 true。
+     *
+     * 3. 【已移除】曾试验 tileNearestParentFirst（近父级请求优先于本级 + 每帧 1/3
+     *    配额）：被配额跳过的候选不入队，下一帧又被列为缺失，瓦片持续在途时形成
+     *    "每帧重新调度"的循环；且父级抢占浏览器连接、推迟本级出图。已彻底回退。
+     *
+     * 两项均可独立设为 false / true 切换（A/B 用）。
+     */
+    tileNearestAncestorFallback: true,
+    tileNearestParentAlways: false,
+
+    /**
+     * 【§48 最近父级垫底】z-1 恒包含进 parents（见 TileLayer.isParentTile），
+     * 但请求侧做两项收敛（TileLayerRendererable._getTilesInCurrentFrame）：
+     *  1. 未缓存的 z-1 节点只有在「其某个 z 级子节点在本帧视口网格内且此刻未缓存」
+     *     时才进入请求候选——本级已全覆盖的 z-1 不请求；
+     *  2. z-1 父级请求走独立小预算 tileParentUnderlayBudget（默认 4），不占本级
+     *     loadingLimit；本级候选永远优先。
+     * 已缓存的 z-1 无条件立即作为背景垫底（零请求成本）。
+     *
+     * 解决：注记层 maxBackgroundTileZoomGap=1 时 _findParentTile 只查 z-1，而
+     * isParentTile 开区间不含 z-1 → 本级缺失处零背景（慢网实测 hole=grid=59、
+     * 过渡期 1.4s 注记层 par 恒 0），表现为「初始化后注记部分地方没渲染、
+     * 手动缩放一下才出来」。与 tileNearestParentAlways 的区别：后者把所有层级的
+     * z-1 全量送进请求候选（慢网请求数 +80%），本项只请求本级缺失处。
+     * 设为 false 完全回退旧行为。
+     */
+    tileParentUnderlay: true,
+    tileParentUnderlayBudget: 4,
+
+    /**
+     * 【§48 缩放期清理被越过的旧在途请求】栅格层缩放期间（retireTiles 的
+     * preserveLoadingOnRasterZooming）原本无条件保留所有在途请求。飞行动画
+     * z5→z11 时，z5/z8 的请求在慢网下滞留数秒、把并发槽位（12）占满，
+     * 当前层级 q=0、注记层整段空白（实测 3s）。开启后，层级差 ≥2 的旧在途
+     * 请求允许被 abort（它们到达后也不会被绘制）；当前层与最近父级仍完整保留。
+     * 设为 false 回退旧行为。
+     */
+    tileAbortStaleZoomLoading: true,
+
+    /**
+     * 栅格瓦片 stencil 层级化（缩放/平移加载闪烁修复）。
+     *
+     * 旧实现每个瓦片 mesh 的 stencil ref = |目标层级 − 瓦片层级|：
+     * z−1 的父级与 z+1 的子级 ref 相同。缩小时"旧高层级瓦片（快照）"与
+     * "低层级父级"ref 相等，后画者会整片盖住先画者而不是只填空洞；
+     * 目标层级在 x.5 跳变的瞬间，两者的绘制先后关系翻转 → 覆盖关系在帧间翻转，
+     * 表现为整屏闪烁。
+     *
+     * 开启后 ref = maxZoom − z + 1（层级的减函数），配合 cmp '<=' + zpass replace：
+     * 高层级（精细）瓦片总能通过测试并写入更小的 ref，其后更粗的瓦片被拒绝，
+     * 即"精细者胜、粗者只填空洞"，与绘制先后顺序无关。
+     * 设为 false 回退旧的绝对值方案。
+     */
+    rasterStencilMonotonic: true,
+
+    /**
+     * 栅格瓦片统一淡入模型（缩放/平移加载闪烁修复）。
+     *
+     * 平滑来自一条硬约束：屏幕上每个像素永远只有**一层不透明**的瓦片
+     * mesh，层级过渡是同一个片元内 `mix(子纹理, 父纹理, t)`，权重和恒为 1。
+     * 本引擎此前有三套 mesh 级透明度并存并叠加：
+     *   - 当前瓦片 × progressiveCurrentOpacity
+     *   - 背景 × backgroundTileOpacity（栅格 settle 0.72→0 / 矢量两阶段 1→0.15→0）
+     *   - settle 期间抑制逐瓦片淡入（新瓦片硬切上屏）
+     * 「背景 α 衰减」与「子级 α 淡入」同时发生时，合成亮度 = 子α + 父α×(1−子α)，
+     * 两者进度不同步就会产生亮度脉动；背景源切换时更是整屏跳变。
+     *
+     * 开启后（仅栅格 TileLayer，矢量图层不变）：
+     *   1. 背景 mesh 不透明度恒为 1，不再做 settle / 两阶段衰减；
+     *   2. 当前瓦片不再叠加 progressiveCurrentOpacity；
+     *   3. 缩放过程中不再抑制逐瓦片淡入——新瓦片经片元内 crossfade
+     *      （TileLayerGLRenderer 的 _fadeSession / HAS_CROSSFADE）从父纹理平滑显现；
+     *      无父纹理时按不透明方式直接上屏（下方本就没有可混合的内容）。
+     * 首屏 boot 期仍抑制淡入（首批瓦片就绪前 fadeDuration 视为 0）。
+     * 设为 false 完全回退旧的三套透明度叠加行为。
+     */
+    rasterUnifiedFade: true,
+
+    /**
+     * 栅格瓦片缩小方向的反向 crossfade（仅栅格 TileLayer）：
+     * 旧高层级子瓦片淡出期间继续参与合成，直到新父级就绪。
+     *
+     * 放大方向的淡入此前已由片元内 mix(父, 子, t) 实现；缩小方向缺失：缩小时旧的
+     * **高层级子瓦片**（背景 pass）被原样画到"新层级瓦片全部就绪、背景整体撤除"为止，
+     * 撤除那一帧整屏从旧层级硬切到新层级（实测连续跨 3 级缩回：单段 8 次亮度跳变、
+     * 最大 23.2）。
+     *
+     * 开启后：旧子瓦片片元内 mix(旧子纹理, 新父纹理, t)，t 由 0 推进到 1
+     * （时长 = 图层 fadeDuration）；推进期间子 mesh 不透明，到 1 后退出渲染。
+     * 会话锚点为"关系在父级数据到达时建立"：首次解析到已就绪的新父级
+     * 纹理时开始计时；新父级未就绪时子瓦片不透明原样绘制（与旧行为一致）。
+     * 过渡期间子瓦片被保活在 childTiles 中（基类 _reverseFadingChildren），
+     * 直到会话结束。
+     * 设为 false 回退旧行为。
+     */
+    rasterReverseFade: true,
 
     /**
      * §27 URL-MVT 空瓦片自愈（water-infra-3d-gis 建筑白模中间规则空洞修复）。

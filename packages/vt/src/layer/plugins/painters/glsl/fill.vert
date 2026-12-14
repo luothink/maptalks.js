@@ -140,12 +140,15 @@ uniform mat4 positionMatrix;
 
 #include <vt_position_vert>
 #include <highlight_vert>
+#include <globe_vert>
 
 
 void main() {
     vec3 myPosition = unpackVTPosition();
     vec4 localVertex = vec4(myPosition, 1.);
     gl_Position = projViewModelMatrix * positionMatrix * localVertex;
+    // globe：mercator→球面逐顶点形变（平面/球面双矩阵按 uGlobeTransition 插值）
+    gl_Position = globe_morph(gl_Position, myPosition.xy, positionMatrix);
 
     // #ifndef ENABLE_TILE_STENCIL
     //     vPosition = aPosition.xy;

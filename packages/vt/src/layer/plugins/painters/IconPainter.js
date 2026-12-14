@@ -1,7 +1,7 @@
 import * as maptalks from 'maptalks';
 import { isFunctionDefinition } from '@maptalks/function-type';
 import CollisionPainter from './CollisionPainter';
-import { reshader, getWGSLSource } from '@maptalks/gl';
+import { reshader, getWGSLSource, GlobeUtil } from '@maptalks/gl';
 import { vec2, mat4 } from '@maptalks/gl';
 import vert from './glsl/marker.vert';
 import frag from './glsl/marker.frag';
@@ -10,6 +10,8 @@ import { getIconBox } from './util/get_icon_box';
 import { isNil, isIconText, getUniqueIds, extend } from '../Util';
 import { GAMMA_SCALE, isLabelCollides, getLabelEntryKey, getTextFnTypeConfig } from './util/create_text_painter';
 import CollisionGroup from './CollisionGroup';
+
+const { getGlobeUniformValues, createGlobeModelMatrixUniform } = GlobeUtil;
 
 import { updateOneGeometryFnTypeAttrib } from './util/fn_type_util';
 import { GLYPH_SIZE, ICON_SIZE } from './Constant';
@@ -47,9 +49,10 @@ class IconPainter extends CollisionPainter {
         this.isLabelCollides = isLabelCollides.bind(this);
 
         this._meshesToCheck = [];
-        // §26: marker.vert 不消费 aTerrainAltitude，terrainVector 直绘时不应
-        // 按「是否带地形高程属性」过滤 icon mesh。
-        this.isIconPainterWithoutTerrainAltitude = true;
+        // §46: marker.vert 经 unpackVTPosition() 是消费 aTerrainAltitude 的（与 line/text 相同）。
+        // 此前误标为 true 跳过地形高程补算，导致 icon 的 z 恒为 0（海拔 0 平面），
+        // 而线带真实地形高程 → 倾斜/旋转时点线明显错位。必须走标准 terrainVector 高程补算。
+        this.isIconPainterWithoutTerrainAltitude = false;
         // §26: 由 getUniformValues 每次绘制前刷新，extraCommandProps 回调读取
         this._terrainSkinPass = false;
         this._terrainDepthAlways = false;
@@ -67,8 +70,10 @@ class IconPainter extends CollisionPainter {
     }
 
     // §26: terrainIconDirect 开关——icon 改走与 text 一致的 terrainVector 屏幕直绘，
-    // 绕过 terrain skin FBO 合成（marker.vert 不消费 aTerrainAltitude，蒙皮路径的
-    // stencil/depth/layerOpacity 状态问题对 icon 无修复必要时可整体避开）。
+    // 绕过 terrain skin FBO 合成（蒙皮路径的 stencil/depth/layerOpacity 状态问题
+    // 对 icon 无修复必要时可整体避开）。
+    // 注意：该路径下 marker.vert 经 unpackVTPosition() 消费 aTerrainAltitude，
+    // icon 会按地形高程抬升（§46 修复点线错位）。
     _isTerrainIconDirect() {
         return maptalks.GlobalConfig.terrainIconDirect !== false && this.layer.options.awareOfTerrain;
     }
@@ -485,7 +490,10 @@ class IconPainter extends CollisionPainter {
         if (!uniqueCollideIds) {
             return;
         }
-        const context = { boxIndex: 0 };
+        const context = {
+            boxIndex: 0,
+            matrix: mat4.multiply(PROJ_MATRIX, this.getMap().projViewMatrix, meshGroup.meshes[0].localTransform)
+        };
         const count = uniqueCollideIds.length;
         for (let i = 0; i < count; i++) {
             this._iterateMeshBox(meshGroup, uniqueCollideIds[i], fn, context);
@@ -493,14 +501,15 @@ class IconPainter extends CollisionPainter {
     }
 
     _iterateMeshBox(mesh, collideId, fn, contextIndex) {
-        const map = this.getMap();
         // TODO  meshes[0]可能是不合法的数据
         const { collideBoxIndex } = mesh.meshes[0].geometry.properties;
         const boxInfos = collideBoxIndex && collideBoxIndex[collideId];
         if (!boxInfos || !boxInfos.length) {
             return false;
         }
-        const matrix = mat4.multiply(PROJ_MATRIX, map.projViewMatrix, mesh.meshes[0].localTransform);
+        // 【碰撞提速】projView × localTransform 对同一 meshGroup 的所有要素相同，
+        // 提升到 forEachBox 外层每 mesh 只算一次（原实现每个 collideId 一次 mat4×mat4）。
+        const matrix = contextIndex.matrix;
         // IconPainter中，一个数据，只会有一个box，所以不需要循环
         let meshBoxes;
         let updated = false;
@@ -782,6 +791,7 @@ class IconPainter extends CollisionPainter {
                         return mat4.multiply([], props['projViewMatrix'], props['modelMatrix']);
                     }
                 },
+                createGlobeModelMatrixUniform(),
                 {
                     name: 'zoomScale',
                     type: 'function',
@@ -850,8 +860,9 @@ class IconPainter extends CollisionPainter {
         const cache = maptalks.MapStateCache[map.id];
         const pitch = cache ? cache.pitch : map.getPitch();
         const bearing = cache ? cache.bearing : map.getBearing();
-        const resolution = cache ? cache.resolution : map.getResolution()
-        return {
+        const resolution = cache ? cache.resolution : map.getResolution();
+
+        const uniforms = {
             layerScale: this.layer.options['styleScale'] || 1,
             mapPitch: pitch * Math.PI / 180,
             mapRotation: bearing * Math.PI / 180,
@@ -868,9 +879,18 @@ class IconPainter extends CollisionPainter {
 
             blendSrcIsOne: +(!!(blendSrc === 'one' || blendSrc === 1)),
             viewport: isRenderingTerrainSkin && context && context.viewport,
-            isRenderingTerrain: +!!isRenderingTerrainSkin
+            isRenderingTerrain: +!!isRenderingTerrainSkin,
+
         };
-    }
+
+        // globe：球面形变 uniforms（transition=0 时着色器 morph 早退）
+
+        Object.assign(uniforms, getGlobeUniformValues(map, context));
+
+        return uniforms;
+
+        }
+
 
     getUniqueEntryKey(mesh, idx) {
         if (!this._isTextGeo(mesh.geometry)) {

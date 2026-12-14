@@ -1,6 +1,6 @@
 import * as maptalks from 'maptalks';
 import BasicPainter from './BasicPainter';
-import { vec2, reshader, mat4, getWGSLSource } from '@maptalks/gl';
+import { vec2, reshader, mat4, getWGSLSource, GlobeUtil } from '@maptalks/gl';
 import vert from './glsl/fill.vert';
 import frag from './glsl/fill.frag';
 import pickingVert from './glsl/fill.picking.vert';
@@ -14,6 +14,7 @@ import { getVectorPacker } from '../../../packer/inject';
 import { limitPolygonDefinesByDevice } from './util/limit_defines';
 
 const { INVALID_TEX_COORD } = getVectorPacker();
+const { getGlobeUniformValues, createGlobeModelMatrixUniform } = GlobeUtil;
 
 const IDENTITY_ARR = mat4.identity([]);
 
@@ -646,7 +647,8 @@ class FillPainter extends BasicPainter {
                                 mat4.multiply(projViewModelMatrix, props['projViewMatrix'], props['modelMatrix']);
                                 return projViewModelMatrix;
                             }
-                        }
+                        },
+                        createGlobeModelMatrixUniform()
                     ],
                     extraCommandProps,
                     enableStencil: () => {
@@ -670,6 +672,7 @@ class FillPainter extends BasicPainter {
                     return projViewModelMatrix;
                 }
             },
+            createGlobeModelMatrixUniform(),
         ];
         const defines = {};
         this.fillIncludes(defines, uniforms, context);
@@ -701,9 +704,14 @@ class FillPainter extends BasicPainter {
             glScale,
             viewport: isRenderingTerrainSkin && context && context.viewport,
             maskViewport: isRenderingTerrainSkin && context && context.maskViewport,
-            hasSSRGround: context && context.hasSSRGround
+            hasSSRGround: context && context.hasSSRGround,
+
             // blendSrcIsOne: +(!!(blendSrc === 'one' || blendSrc === 1))
         };
+        // globe：球面形变 uniforms（transition=0 时着色器 morph 早退）
+
+        Object.assign(uniforms, getGlobeUniformValues(map, context));
+
         this.setIncludeUniformValues(uniforms, context);
         return uniforms;
     }

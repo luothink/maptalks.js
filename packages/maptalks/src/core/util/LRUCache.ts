@@ -58,6 +58,16 @@ class LRUCache {
     _pinLimit: number;
     //@internal
     _pinned: Set<any>;
+    // 【大幅缩放防跳变】pin 优先级回调：返回数字，越小越优先占用名额。
+    // 未设置时保持"先到先得"；设置后名额已满时会用高优先级条目替换最低优先级的
+    // 已 pin 条目（见 _isProtected）。栅格图层按"与当前层级的距离"赋优先级，
+    // 让近邻祖先优先于远祖先——否则 z7/z8 这类较远祖先先遍历到就占满名额，
+    // 真正会被用作背景的 z11/z12 反而 pin 不上（实测常规放大一次被逐
+    // anc1×20、cur×6，新瓦片反复重载造成亮度跳变）。
+    //@internal
+    _pinPriority: Function;
+    //@internal
+    _pinnedPriority: Map<any, number>;
     // 【§29 驱逐最小年龄】条目 key → 插入时间戳（performance.now()）。
     // 仅当 GlobalConfig.tileCacheEvictMinAge 开启时，条数驱逐
     // （add→shrink→_evictOldest）会跳过"年龄 < tileCacheEvictMinAgeMs"
@@ -92,12 +102,16 @@ class LRUCache {
      * 注册 pin 谓词与上限。被 pin 的条目在驱逐时从 LRU 端跳过，
      * 直到 pinned 数量达到上限。传入假值即关闭 pin。
      */
-    setPinCheck(check: Function, limit: number) {
+    setPinCheck(check: Function, limit: number, priority?: Function) {
         this._pinCheck = check || null;
         this._pinLimit = Math.max(0, limit || 0);
+        this._pinPriority = priority || null;
         if (!this._pinCheck || !this._pinLimit) {
             if (this._pinned && this._pinned.size) {
                 this._pinned.clear();
+            }
+            if (this._pinnedPriority && this._pinnedPriority.size) {
+                this._pinnedPriority.clear();
             }
         }
         return this;
@@ -126,6 +140,9 @@ class LRUCache {
         if (this._pinned && this._pinned.size) {
             this._pinned.delete(key);
         }
+        if (this._pinnedPriority && this._pinnedPriority.size) {
+            this._pinnedPriority.delete(key);
+        }
     }
 
     //@internal
@@ -142,6 +159,9 @@ class LRUCache {
                 return true;
             }
             this._pinned.delete(key);
+            if (this._pinnedPriority && this._pinnedPriority.size) {
+                this._pinnedPriority.delete(key);
+            }
             return false;
         }
         if (this._pinCheck(data)) {
@@ -150,7 +170,40 @@ class LRUCache {
             }
             if (this._pinned.size < this._pinLimit) {
                 this._pinned.add(key);
+                if (this._pinPriority) {
+                    if (!this._pinnedPriority) {
+                        this._pinnedPriority = new Map();
+                    }
+                    this._pinnedPriority.set(key, this._pinPriority(data));
+                }
                 return true;
+            }
+            // 【pin 优先级替换】名额已满：若设置了优先级回调，且本条目优先级高于
+            // 已 pin 中最不优先者，则替换之（被替换者本轮起不再受保护，可被正常驱逐）。
+            // 无优先级回调时保持"先到先得"的旧行为。
+            if (this._pinPriority) {
+                if (!this._pinnedPriority) {
+                    this._pinnedPriority = new Map();
+                }
+                // 同步：清理已不在 _pinned 中的陈旧优先级记录
+                const mine = this._pinPriority(data);
+                let worstKey;
+                let worstPriority = -Infinity;
+                for (const pk of this._pinned) {
+                    const pp = this._pinnedPriority.has(pk) ? this._pinnedPriority.get(pk) : this._pinPriority(this.data.get(pk));
+                    if (pp === undefined) continue;
+                    if (pp > worstPriority) {
+                        worstPriority = pp;
+                        worstKey = pk;
+                    }
+                }
+                if (worstKey !== undefined && mine < worstPriority) {
+                    this._pinned.delete(worstKey);
+                    this._pinnedPriority.delete(worstKey);
+                    this._pinned.add(key);
+                    this._pinnedPriority.set(key, mine);
+                    return true;
+                }
             }
         }
         return false;
@@ -168,6 +221,9 @@ class LRUCache {
         this._sizes = new Map();
         if (this._pinned && this._pinned.size) {
             this._pinned.clear();
+        }
+        if (this._pinnedPriority && this._pinnedPriority.size) {
+            this._pinnedPriority.clear();
         }
         // 【§29】年龄表同步清空，避免跨 reset 的陈旧时间戳
         if (this._insertedAt && this._insertedAt.size) {

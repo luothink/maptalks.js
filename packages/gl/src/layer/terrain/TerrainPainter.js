@@ -43,6 +43,9 @@ class TerrainPainter {
         // 这样场景成员不变时不会每帧 dirty / 重建 opaque/transparent 数组 / 重排序。
         // Retained-scene bookkeeping: the set of meshes actually drawn this frame.
         this._frameMeshSeen = new Set();
+        // 【坑底被底图盖住修复】本帧"因蒙皮无内容被跳过、确实不上屏"的地形瓦片数。
+        // 见 addTerrainImage 与 getSkippedTilesInFrame。
+        this._skippedTilesInFrame = 0;
         this._createEmptyTerrainGeo();
     }
 
@@ -50,8 +53,50 @@ class TerrainPainter {
         this.layer.getRenderer().setToRedraw();
     }
 
+    /**
+     * 本帧"因蒙皮无内容而被跳过、确实不上屏"的地形瓦片数。
+     * > 0 表示画面上真的有地形空洞（露出地图背景），底图兜底才有必要；
+     * === 0 表示地形已完整覆盖，任何平面底图都只会多余地盖在地形之上
+     * （典型受害：低于 z=0 的开挖坑底）。
+     * 调用时机：TerrainLayerRenderer._endFrame（本帧所有 drawTile 之后）。
+     */
+    getSkippedTilesInFrame() {
+        return this._skippedTilesInFrame;
+    }
+
     getMap() {
         return this.layer.getMap();
+    }
+
+    /**
+     * 卷帘蒙皮是否生效：GroupGLLayer 开启了卷帘，且地形蒙皮处于可用状态。
+     * 直接向渲染器实时查询（而非读取 _drawTiles 写入的 _activeSwipeLayers）：
+     * startFrame 早于 _drawTiles 执行，读缓存值会滞后一帧。
+     */
+    _swipeSkinEnabled() {
+        const renderer = this.layer.getRenderer();
+        return !!(renderer && renderer._getSwipeSkinLayers && renderer._getSwipeSkinLayers());
+    }
+
+    /**
+     * 卷帘分割线在帧缓冲中的位置（设备像素）与方向（+1 左侧 / -1 右侧）。
+     * 地形渲染到 GroupGLLayer 的 _targetFBO，其尺寸与 GroupGLLayerRenderer 计算裁剪矩形
+     * 所用的 canvas 尺寸同源，故 gl_FragCoord.x 可直接与之比较。
+     */
+    _getSwipeSplitUniform() {
+        const out = this._swipeSplit || (this._swipeSplit = [0, 1]);
+        // 不能用 layer.getMap() 反查 GroupGLLayer（它返回真正的 Map），经渲染器取
+        const renderer = this.layer.getRenderer();
+        const groupLayer = renderer && renderer._getGroupLayer ? renderer._getGroupLayer() : null;
+        const clip = groupLayer && groupLayer._swipeClip;
+        let width = 0;
+        const canvas = this.layer.getRenderer().canvas;
+        if (canvas && canvas.width) {
+            width = canvas.width;
+        }
+        out[0] = clip && width ? Math.round(clip.position * width) : 0;
+        out[1] = clip && clip.direction === 'right' ? -1 : 1;
+        return out;
     }
 
     startFrame(context) {
@@ -73,6 +118,22 @@ class TerrainPainter {
             delete defines['HAS_COLORS'];
         }
         this.shader.shaderDefines = defines;
+        // 【卷帘】卷帘开启且地形蒙皮生效时启用第二张蒙皮。
+        // HAS_SWIPE_SKIN          → terrain.frag（默认地形 shader）
+        // HAS_TERRAIN_SWIPE_SKIN  → pbr standard.frag（lit 地形，TerrainLitPainter）
+        // 两个 define 同时设置：另一条路径的 shader 中不含对应代码，define 无副作用。
+        const swipeOn = this._swipeSkinEnabled();
+        if (swipeOn) {
+            if (!defines['HAS_SWIPE_SKIN']) {
+                defines['HAS_SWIPE_SKIN'] = 1;
+                defines['HAS_TERRAIN_SWIPE_SKIN'] = 1;
+                this.shader.shaderDefines = defines;
+            }
+        } else if (defines['HAS_SWIPE_SKIN']) {
+            delete defines['HAS_SWIPE_SKIN'];
+            delete defines['HAS_TERRAIN_SWIPE_SKIN'];
+            this.shader.shaderDefines = defines;
+        }
         // 【性能】不再每帧 clear() 整个 scene：改为开始记录本帧可见 mesh，
         // 未在本帧被标记的 mesh 会在 endFrame 前被剔除（保留式场景）。
         // retain/update 机制：场景成员不变时不
@@ -80,6 +141,7 @@ class TerrainPainter {
         // Scene 每帧 dirty，持续分配 opaque/transparent 数组并重排。
         // Retained scene: begin a new frame by clearing only the "seen" set.
         this._frameMeshSeen.clear();
+        this._skippedTilesInFrame = 0;
     }
 
     // 【性能】把 mesh 加入本帧可见集合 + 场景（幂等）。替代直接 _leafScene.addMesh。
@@ -220,6 +282,31 @@ class TerrainPainter {
         }
     }
 
+    /**
+     * 半透明地形必须只绘制地表顶面。martini 网格把瓦片边缘的 skirt 三角形追加在
+     * 顶面三角形之后，skirtOffset 是顶面索引数；若不裁剪 draw range，裙边侧面会
+     * 和顶面一起参与 alpha 混合，表现为一条条竖直的半透明"幕墙"，遮住地下管网。
+     */
+    _updateSkirtDrawRange(mesh, polygonOpacity) {
+        const geometry = mesh && mesh.geometry;
+        const properties = mesh && mesh.properties;
+        const skirtOffset = properties && properties.skirtOffset;
+        const skirtCount = properties && properties.skirtCount;
+        if (!geometry || typeof skirtOffset !== 'number' || !skirtCount) {
+            return;
+        }
+        let layerOpacity = this.layer.options['opacity'];
+        if (isNil(layerOpacity)) {
+            layerOpacity = 1;
+        }
+        const translucent = (isNil(polygonOpacity) ? 1 : polygonOpacity) * layerOpacity < 1 - 1e-3;
+        // -1 恢复 Geometry 的完整 count；仅在状态变化时修改，避免无谓地提升 geometry 版本。
+        const drawCount = translucent ? skirtOffset : -1;
+        if (geometry.count1 !== drawCount) {
+            geometry.setDrawCount(drawCount);
+        }
+    }
+
     addTerrainImage(tileInfo, tileImage, opacity) {
         const mesh = tileImage.terrainMesh;
         if (mesh && mesh.geometry && tileImage.skin) {
@@ -230,6 +317,9 @@ class TerrainPainter {
             // FBO was freshly created and has no composited imagery yet.
             const skinCount = this.layer.getSkinCount();
             if (skinCount > 0 && tileImage.skinHasContent === false) {
+                // 这块地形瓦片本帧确实不上屏 —— 唯一真正可能露出地图背景（白块）的情况。
+                // 记下来，供 GroupGLLayer 的底图兜底判定（见 getSkippedTilesInFrame）。
+                this._skippedTilesInFrame++;
                 return;
             }
             const polygonOpacity = isNil(opacity) ? 1 : opacity;
@@ -237,6 +327,15 @@ class TerrainPainter {
                 return;
             }
             mesh.setUniform('skin', tileImage.skin.color[0]);
+            // 【卷帘】卷帘蒙皮：该瓦片尚未合成出卷帘蒙皮内容时（瓦片刚创建 /
+            // 对比底图瓦片还在加载），绑定全透明占位纹理。着色器用预乘 over 算子叠加，
+            // 透明 = 不改变主蒙皮，卷帘侧自然回退为主蒙皮内容。
+            if (this._swipeSkinEnabled()) {
+                const swipeReady = tileImage.swipeSkin && tileImage.swipeSkinHasContent === true;
+                mesh.setUniform('swipeSkin', swipeReady ? tileImage.swipeSkin.color[0] : this.getEmptySkinTexture());
+            } else if (hasOwn(mesh.uniforms, 'swipeSkin')) {
+                mesh.setUniform('swipeSkin', null);
+            }
             // A missing mask (tile recycled / mask texture destroyed) must not
             // skip the whole terrain tile -- that leaves a white hole in the
             // map. The white 2x2 placeholder is a valid "no height mask" value
@@ -245,9 +344,7 @@ class TerrainPainter {
             mesh.setUniform('flatMask', mask);
             mesh.setUniform('maskResolution', [mask.width, mask.height]);
             mesh.setUniform('polygonOpacity', polygonOpacity);
-            // const { skirtOffset, skirtCount } = mesh.properties;
-            // mesh.geometry.setDrawOffset(skirtOffset);
-            // mesh.geometry.setDrawCount(skirtCount);
+            this._updateSkirtDrawRange(mesh, polygonOpacity);
             this._addFrameMesh(mesh);
         }
     }
@@ -259,6 +356,16 @@ class TerrainPainter {
         let renderCount = 0;
 
         const uniforms = this.getUniformValues();
+        // 【卷帘】分割线位置每帧读取（拖动时只改 uniform，不触发蒙皮重合成）。
+        // 两组 uniform 名分别对应默认地形 shader（swipe*）与 lit 地形 shader（terrainSwipe*）；
+        // regl 只为 shader 中实际 active 的 uniform 生成 prop，未使用的名字不产生开销。
+        if (this._swipeSkinEnabled()) {
+            const split = this._getSwipeSplitUniform();
+            uniforms['swipeSplitX'] = split[0];
+            uniforms['swipeDir'] = split[1];
+            uniforms['terrainSwipeSplitX'] = split[0];
+            uniforms['terrainSwipeDir'] = split[1];
+        }
 
         const fbo = this._getRenderFBO(context);
         this.shader.filter = context && context.sceneFilter;
@@ -367,7 +474,13 @@ class TerrainPainter {
                 mask: () => {
                     const depthMask = this.layer.options['depthMask'];
                     // 过渡期间透明地形不能写深度，否则会提前遮挡仍在显示的平面底图。
-                    return !!depthMask && !this.layer._terrainTransitioning;
+                    if (!depthMask || this.layer._terrainTransitioning) {
+                        return false;
+                    }
+                    // 地表透明：半透明地形若写入深度，后绘制的地下三维管网（ThreeLayer）
+                    // 会因为深度测试失败而完全透不出来。与过渡期同理，仅做深度测试不写深度。
+                    const opacity = this.layer.options['opacity'];
+                    return isNil(opacity) || opacity >= 1 - 1e-3;
                 },
                 func: this.layer.options['depthFunc'] || '<='
                 // func: (_, props) => {

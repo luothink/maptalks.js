@@ -827,7 +827,10 @@ export default class LinePack extends VectorPack {
         let leftNormalDistance = 0;
         let rightNormalDistance = 0;
         // 根据 normal 计算shader中 linesofar 的修正值，保证pattern不会因为lineJoin变形
-        if (segment.middleVertex) {
+        // 【Worker 提速】normalDistance 只在 pattern/dash 样式下写入 aExtrude（见 addCurrentVertex），
+        // 普通实线（管网主流样式）跳过计算：每顶点省 2 次 vec2.set + vec2.dot + 2 次 mag。
+        const needNormalDistance = this.iconAtlas || this.hasDasharray;
+        if (needNormalDistance && segment.middleVertex) {
             // join 左边的方向和线长
             TEMP_NORMAL_1.x = leftX;
             TEMP_NORMAL_1.y = leftY;

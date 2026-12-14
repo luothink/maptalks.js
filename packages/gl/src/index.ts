@@ -8,7 +8,8 @@ export { default as MapGPURenderer } from  './map/MapGPURenderer';
 
 import * as HighlightUtil from './layer/util/highlight';
 import * as ContextUtil from './layer/util/context';
-export { GroupGLLayer, GroundPainter, CanvasCompatible, HighlightUtil, ContextUtil };
+import * as GlobeUtil from './layer/util/globe';
+export { GroupGLLayer, GroundPainter, CanvasCompatible, HighlightUtil, ContextUtil, GlobeUtil };
 
 import './layer/TileLayerGLRenderer';
 import './map/MapGLRenderer';

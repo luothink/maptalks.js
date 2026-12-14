@@ -104,7 +104,6 @@ const options: GroupGLLayerOptions = {
 };
 
 //
-const emptyMethod = () => { return; };
 const EMPTY_COORD0 = new maptalks.Coordinate(0, 0);
 const TEMP_VEC3: vec3 = [0, 0, 0];
 const coord0: [number, number, number] = [0, 0, 0], coord1: [number, number, number] = [0, 0, 0];
@@ -132,6 +131,8 @@ export default class GroupGLLayer extends maptalks.Layer {
     _layerMap: Record<string, maptalks.Layer>
     //@internal
     _polygonOffset?: number
+    //@internal
+    _swipeClip: { layers: string[], position: number, direction: 'left' | 'right' }
     //TODO 需要等analysis类型定义
     //@internal
     _analysisTaskList: Analysis[]
@@ -206,6 +207,125 @@ export default class GroupGLLayer extends maptalks.Layer {
     //@internal
     _getSceneConfig(): GroupGLLayerSceneConfig {
         return this.options.sceneConfig || {};
+    }
+
+    /**
+     * 设置卷帘裁剪：clipLayers 里的子图层只在分割线的一侧绘制（GPU scissor，
+     * 不产生额外的图层渲染 / 纹理 / 瓦片请求），其余子图层两侧照常绘制。
+     *
+     * 典型用法（底图卷帘）：把「对比底图」图层放进 clipLayers 并让其可见，
+     * 「当前底图」图层保持可见，两侧叠加的管网 / 白模 / 三维图层不放进 clipLayers。
+     *
+     * Set a swipe (curtain) clip: layers in clipLayers are drawn only on one side
+     * of a vertical divider using the GPU scissor test (no extra layer render,
+     * texture or tile requests); all other child layers are drawn on both sides.
+     *
+     * @param clip - null 关闭卷帘；否则：
+     *  - layers     需要裁剪的子图层（Layer 实例或 id），只在 position 指定的一侧绘制
+     *  - position   分割线位置，0-1（相对地图容器宽度），默认 0.5
+     *  - direction  被裁剪图层绘制在分割线的哪一侧：'left' | 'right'，默认 'left'
+     * @returns this
+     */
+    setSwipeClip(clip: GroupGLLayerSwipeClip | null): this {
+        let swipeClip = null;
+        if (clip) {
+            const layers = clip.layers || [];
+            swipeClip = {
+                layers: (Array.isArray(layers) ? layers : [layers]).map(layer => {
+                    return maptalks.Util.isString(layer) ? layer : (layer as maptalks.Layer).getId();
+                }),
+                position: isNil(clip.position) ? 0.5 : Math.min(1, Math.max(0, +clip.position || 0)),
+                direction: clip.direction === 'right' ? 'right' : 'left'
+            };
+        }
+        const prevLayers = this._getSwipeClipLayers();
+        this['_swipeClip'] = swipeClip;
+        const renderer = (this as any).getRenderer();
+        if (renderer) {
+            renderer.updateSwipeClip();
+        }
+        // 地形开启时底图走蒙皮离屏合成：卷帘图层集合发生变化（开启/关闭/切换对比底图）
+        // 必须通知地形渲染器，让所有缓存瓦片的主蒙皮与卷帘蒙皮按新集合重合成。
+        const terrainRenderer = this._terrainLayer && (this._terrainLayer as any).getRenderer && (this._terrainLayer as any).getRenderer();
+        if (terrainRenderer && terrainRenderer.onSwipeClipChange) {
+            const nextLayers = this._getSwipeClipLayers();
+            const changed = prevLayers.length !== nextLayers.length ||
+                prevLayers.some((layer, i) => layer !== nextLayers[i]);
+            if (changed) {
+                terrainRenderer.onSwipeClipChange();
+            }
+        }
+        return this;
+    }
+
+    /**
+     * 获取当前卷帘裁剪配置（未开启时返回 null）
+     * Get the current swipe clip config (null when disabled)
+     */
+    getSwipeClip(): GroupGLLayerSwipeClip | null {
+        const clip = this['_swipeClip'];
+        if (!clip) {
+            return null;
+        }
+        const layers = [];
+        for (let i = 0; i < clip.layers.length; i++) {
+            const layer = this.getChildLayer(clip.layers[i]);
+            if (layer) {
+                layers.push(layer);
+            }
+        }
+        return {
+            layers,
+            position: clip.position,
+            direction: clip.direction
+        };
+    }
+
+    /**
+     * 只更新分割线位置（拖动卷帘时逐帧调用），等价于 setSwipeClip 但复用已有的
+     * 裁剪图层集合，避免每帧重建图层 id 列表。
+     * Update only the divider position while keeping the clipped-layer set.
+     */
+    setSwipeClipPosition(position: number): this {
+        const clip = this['_swipeClip'];
+        if (!clip) {
+            return this;
+        }
+        clip.position = isNil(position) ? 0.5 : Math.min(1, Math.max(0, +position || 0));
+        const renderer = (this as any).getRenderer();
+        if (renderer) {
+            renderer.updateSwipeClip();
+        }
+        return this;
+    }
+
+    /**
+     * 当前卷帘裁剪所包含的子图层实例列表（未开启卷帘时返回空数组）。
+     * 地形蒙皮渲染器用它决定哪些图层只参与「卷帘侧」蒙皮合成。
+     * @internal
+     */
+    _getSwipeClipLayers(): maptalks.Layer[] {
+        const clip = this['_swipeClip'];
+        if (!clip || !clip.layers || !clip.layers.length) {
+            return [];
+        }
+        const out = [];
+        for (let i = 0; i < clip.layers.length; i++) {
+            const layer = this.getChildLayer(clip.layers[i]);
+            if (layer) {
+                out.push(layer);
+            }
+        }
+        return out;
+    }
+
+    /**
+     * 卷帘裁剪是否处于开启状态
+     * @internal
+     */
+    _hasSwipeClip(): boolean {
+        const clip = this['_swipeClip'];
+        return !!(clip && clip.layers && clip.layers.length);
     }
 
     getGroundConfig(): SceneGround {
@@ -693,6 +813,10 @@ export default class GroupGLLayer extends maptalks.Layer {
         }
         this._terrainLayer = new TerrainLayer('__terrain_in_group', info);
         const terrainLayer = this._terrainLayer as any;
+        // 记录所属的 GroupGLLayer：TerrainLayer.getMap() 返回的是真正的 Map（_bindMap
+        // 对非 Map 的 parent 会向上取 parent.getMap()），地形渲染器无法从 getMap() 反查
+        // GroupGLLayer。卷帘蒙皮需要读取 GroupGLLayer 的裁剪配置，故显式记录引用。
+        terrainLayer._groupLayer = this;
         // 必须在绑定蒙皮和加入渲染管线前设置：Layer.isVisible() 会把 opacity=0
         // 视为不可见，而默认 opacity=1 又会让底图在首帧被跳过。极小非零值既允许
         // 地形后台预加载，也能保持平面底图连续显示。
@@ -893,6 +1017,14 @@ export default class GroupGLLayer extends maptalks.Layer {
             if (!map || !terrainLayer.getMap()) {
                 return false;
             }
+            // globe 渲染中：地形是平面特化路径（TerrainLayerRenderer 已被 GroupGLLayerRenderer
+            // 整体跳过），蒙皮替换逻辑不能生效——否则栅格底图因 terrainOpacity>=1 被整体跳过、
+            // VT 走 drawTileOnTerrain 画进离屏蒙皮纹理，而地形网格又不上屏，球面上既无底图
+            // 也无蒙皮，只剩天空；VT 的 getTiles 还会被换成 getSkinTiles 打乱球面调度。
+            // globe 下所有 skin layer 一律走原始 drawTile（球面形变在 shader 中完成）。
+            if (map._globeTransition > 0 && map._globeTransitionAtZoom && map._globeTransitionAtZoom() > 0) {
+                return false;
+            }
             const zoom = map.getZoom();
             return zoom >= terrainLayer.getMinZoom() && zoom <= terrainLayer.getMaxZoom();
         };
@@ -905,8 +1037,8 @@ export default class GroupGLLayer extends maptalks.Layer {
             const layer = layers[i] as any;
             const renderer = layer.getRenderer() as any;
             if (renderer.renderTerrainSkin) {
-                if (renderer.deleteTile === emptyMethod) {
-                    // 已经被初始化过了
+                if ((renderer as any).__terrainSkinWrapped) {
+                    // 已经被初始化过了（显式标记，替代失效的 emptyMethod 判据）
                     skinLayers.push(layers[i]);
                     continue;
                 }
@@ -987,6 +1119,13 @@ export default class GroupGLLayer extends maptalks.Layer {
                             layer.options.opacity = originalOpacity;
                             return result;
                         }
+                        // 【地表透明】用户手动把地形调成半透明（非引擎淡入淡出）时，
+                        // 底图影像已经烘焙进地形蒙皮纹理，不需要再叠加一层平面底图：
+                        // 叠加会让"地表透明度越低、平面底图越不透明"，地下管网反而更透不出来。
+                        // 地形启用/关闭的渐变期间 (_terrainTransitioning) 仍需交叉淡变兜底。
+                        if (!(terrainLayer as any)._terrainTransitioning) {
+                            return;
+                        }
                         const originalOpacity = layer.options.opacity;
                         const baseOpacity = originalOpacity == null ? 1 : originalOpacity;
                         layer.options.opacity = baseOpacity * (1 - terrainOpacity);
@@ -1002,6 +1141,14 @@ export default class GroupGLLayer extends maptalks.Layer {
                         return deleteTileFn.call(renderer, ...args);
                     }
                 }
+                // 【底图切换缺块修复·配套】显式标记"已包装"。
+                // 上方的防重入判据 `renderer.deleteTile === emptyMethod` 永远为 false
+                // （实际赋的是箭头函数），保护形同虚设：地形快速关→开、或
+                // _onChildLayerZIndexChanged 触发 _updateTerrainSkinLayers 时，
+                // drawTile / deleteTile 会被层层重复包装，而 _resetSkinLayer 的
+                // delete 一次只能剥掉一层——残留包装会在地形已移除后继续按
+                // 地形透明度改写底图 opacity，造成底图变暗/缺块。
+                (renderer as any).__terrainSkinWrapped = true;
 
                 skinLayers.push(layers[i]);
             }
@@ -1034,6 +1181,8 @@ export default class GroupGLLayer extends maptalks.Layer {
             }
             delete renderer.drawTile;
             delete renderer.deleteTile;
+            // 清除"已包装"标记，允许下次开启地形时重新包装
+            delete (renderer as any).__terrainSkinWrapped;
         }
 
         delete (layer as any).getTiles;
@@ -1164,6 +1313,19 @@ export type TerrainOptions = {
 }
 
 export type QueryHitResult = [number | null, 0 | 1]
+
+/**
+ * GroupGLLayer 卷帘裁剪配置
+ * Swipe (curtain) clip config for GroupGLLayer
+ */
+export type GroupGLLayerSwipeClip = {
+    // 只在分割线一侧绘制的子图层（Layer 实例或 id）
+    layers: (maptalks.Layer | string)[] | maptalks.Layer | string,
+    // 分割线位置，0-1，相对地图容器宽度
+    position?: number,
+    // 被裁剪图层绘制在分割线的哪一侧
+    direction?: 'left' | 'right'
+};
 
 export type GroupGLLayerOptions = {
     renderer?: 'gl',
@@ -1305,5 +1467,32 @@ export type GroupGLLayerSceneConfig = {
     shadow? : SceneShadow,
     ground?: SceneGround,
     weather?: SceneWeather,
+    sky?: SceneSky,
     postProcess?: ScenePostProcess,
+}
+
+/**
+ * globe 投影下的天空配置（maptalks 提供天空渐变、大气辉光，并扩展星空）。
+ * 数值属性支持 number 或 ["interpolate", ["linear"], ["zoom"], z0, v0, z1, v1, ...] 表达式。
+ * 只在 globe 渲染时生效，mercator 下忽略。
+ */
+export type SceneSky = {
+    /** 关闭后 globe 球外区域透出页面背景（默认开启，只要配置了 sky） */
+    enable?: boolean,
+    /** 天顶颜色，默认 #88c6fc */
+    'sky-color'?: string,
+    /** 地平线颜色，默认 #ffffff */
+    'horizon-color'?: string,
+    /** 雾颜色，默认 #ffffff */
+    'fog-color'?: string,
+    /** 天顶色与地平线色的混合宽度 [0,1]，默认 0.8 */
+    'sky-horizon-blend'?: number | any[],
+    /** 地平线色与雾色的混合比例 [0,1]，默认 0.8 */
+    'horizon-fog-blend'?: number | any[],
+    /** 雾向地面延伸的范围 [0,1]，默认 0.5 */
+    'fog-ground-blend'?: number | any[],
+    /** 大气辉光强度 [0,1]，默认 0.8；建议随 zoom 插值（低 zoom 1 → 高 zoom 0） */
+    'atmosphere-blend'?: number | any[],
+    /** 星空强度 [0,1]，默认 0.9；0 关闭星空 */
+    'star-intensity'?: number
 }

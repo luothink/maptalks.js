@@ -4,6 +4,8 @@ import * as reshader from '../reshader';
 import TexturePoolable from './TexturePoolable';
 import { createImageMesh, updateFilter, updateImageMeshLocalTransform } from './util/imageMesh';
 import { isNil } from './util/util';
+import { getGlobeUniformValues, isGlobeRendering } from './util/globe';
+import { getTileMercatorParams } from 'maptalks';
 import CanvasCompatible from './CanvasCompatible';
 
 const { TileLayerRendererable, LayerAbstractRenderer, testNeedUpdateAltitude } = maptalks.renderer;
@@ -15,6 +17,75 @@ const positionData = new Int16Array([
 const texCoords = new Uint16Array([
     0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0
 ]);
+
+// globe 模式光栅瓦片细分网格：N×N 网格（三角形索引），让球面形变逐顶点发生，
+// 避免低 zoom 时 4 顶点大瓦片直线穿过球面。
+// 细分度随 zoom 在 128~32 段之间动态调整：
+// 球面瓦片细分度：按瓦片的**角跨度**定，而不是只按 zoom 硬编码。
+// 低 zoom 用 128（大瓦片覆盖数百度，边缘弯曲平滑无翘边）；zoom 升高后瓦片角跨度按 2^-z 收缩，
+// 球面在瓦片尺度上迅速趋平，细分度随之下降，到 z10 及以上只需 4 段。
+// 【为什么必须真的降下来】此前 z≤11 恒为 128：每块瓦片 (128+1)² 顶点、32768 个三角形，
+// z11.5（125 块瓦片）一帧 ≈ 400 万个三角形；相机贴地时每块瓦片在屏幕上几乎是平面，
+// 这些三角形全是浪费，GPU 被压到 1~2 fps（表现为整页卡死）。
+// z3 一块瓦片跨 45° 大弧 → 128 段；z8 跨 1.4° → 16 段；z10 跨 0.35° → 4 段。
+const GLOBE_GRID_SEGMENTS_MAX = 128;
+const GLOBE_GRID_SEGMENTS_MIN = 4;
+// 细分度从 z5 开始下降，到 z10 降到最小值（z5 时球占屏 ~74%，z6 起球撑满视口）
+const GLOBE_GRID_ZOOM_START = 5;
+const GLOBE_GRID_ZOOM_END = 10;
+
+export function getGlobeGridSegments(zoom: number): number {
+    const z = Math.max(0, Math.min(GLOBE_GRID_ZOOM_END, zoom || 0));
+    const t = z <= GLOBE_GRID_ZOOM_START ? 0 : (z - GLOBE_GRID_ZOOM_START) / (GLOBE_GRID_ZOOM_END - GLOBE_GRID_ZOOM_START);
+    // 按 2 的幂下降，几何缓存按细分度复用时只有少数几种，不会碎片化
+    const segs = GLOBE_GRID_SEGMENTS_MAX * Math.pow(0.5, t * Math.log2(GLOBE_GRID_SEGMENTS_MAX / GLOBE_GRID_SEGMENTS_MIN));
+    return Math.max(GLOBE_GRID_SEGMENTS_MIN, 1 << Math.round(Math.log2(segs)));
+}
+
+function createGlobeGridGeometryData(n: number) {
+    const vertCount = (n + 1) * (n + 1);
+    const positions = new Float32Array(vertCount * 2);
+    const texcoords = new Float32Array(vertCount * 2);
+    let p = 0;
+    for (let j = 0; j <= n; j++) {
+        for (let i = 0; i <= n; i++) {
+            const u = i / n;
+            const v = j / n;
+            // 与平面 4 顶点条带**完全一致**的几何范围：aPosition.x ∈ [0,1]，
+            // aPosition.y ∈ [0,−1]（y=0 是瓦片北边，与平面 positionData 的
+            // [0,0, 0,−1, 1,0, 1,−1] 同向），localTransform 平移到 (xmin, ymax)
+            // 再 scale(宽,高) 后恰好落在瓦片世界矩形内。
+            // 【不能用 y ∈ [0,+1]】localTransform 是按 y 向下（负方向）设计的，
+            // 正向会把顶点整体推到北边相邻瓦片的位置：纯球面分支不经
+            // localTransform 不受影响，但过渡分支的 flat 坐标会偏北一格，
+            // 与球面坐标 mix 后每块瓦片被压成顶部横条（z11.3 横条根因）。
+            // mercator 映射用 −aPosition.y（见 image.vert），保证 y=0 → 北边。
+            positions[p] = u;
+            positions[p + 1] = -v;
+            texcoords[p] = u;
+            texcoords[p + 1] = v;
+            p += 2;
+        }
+    }
+    const indices = new Uint16Array(n * n * 6);
+    let idx = 0;
+    for (let j = 0; j < n; j++) {
+        for (let i = 0; i < n; i++) {
+            const v00 = j * (n + 1) + i;
+            const v10 = v00 + 1;
+            const v01 = v00 + (n + 1);
+            const v11 = v01 + 1;
+            indices[idx] = v00;
+            indices[idx + 1] = v01;
+            indices[idx + 2] = v10;
+            indices[idx + 3] = v10;
+            indices[idx + 4] = v01;
+            indices[idx + 5] = v11;
+            idx += 6;
+        }
+    }
+    return { positions, texcoords, indices };
+}
 
 const MESH_TO_TEST = { properties: {} };
 
@@ -32,6 +103,10 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
     _tileMeshes: reshader.Mesh[];
     //@internal
     _renderer: reshader.Renderer;
+    //@internal
+    _globeGridGeometry: boolean;
+    //@internal
+    _globeGridSegments: number;
     _debugInfoCanvas: HTMLCanvasElement;
 
     constructor(layer: TileLayer) {
@@ -45,22 +120,58 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
     }
 
     onDrawTileStart(context, parentContext: RenderContext) {
+        const map = this.getMap();
+        const wantGlobe = isGlobeRendering(map);
+        // globe 细分度随 zoom 变化（128→32）：细分度变化时同样需要重建几何
+        const wantSegments = wantGlobe ? getGlobeGridSegments(map.getZoom()) : 0;
+        if (this._globeGridGeometry !== wantGlobe || this._globeGridSegments !== wantSegments) {
+            this._disposeTileGeometry();
+            this._globeGridSegments = wantSegments;
+            // 同步切换 shader 的 HAS_GLOBE_MORPH define
+            if (this._shader && this._shader.setDefines) {
+                this._shader.setDefines(wantGlobe ? { 'HAS_GLOBE_MORPH': 1 } : {});
+            }
+        }
         if (!this._tileGeometry) {
             this._shader = new reshader.ImageShader({
                 extraCommandProps: this._getCommandProps()
             });
-            this._tileGeometry = new reshader.Geometry(
-                {
-                    aPosition: positionData,
-                    aTexCoord: texCoords
-                },
-                4,
-                0,
-                {
-                    positionSize: 2,
-                    primitive: 'triangle strip'
-                }
-            );
+            // globe 模式打开 HAS_GLOBE_MORPH（球面形变 + 片元级地平线裁剪）；
+            // mercator 下不打 define，shader 与旧版（无 globe 代码）编译产物一致。
+            if (this._shader.setDefines) {
+                this._shader.setDefines(wantGlobe ? { 'HAS_GLOBE_MORPH': 1 } : {});
+            }
+            if (wantGlobe) {
+                // globe 模式：细分网格几何（球面形变逐顶点发生，避免大瓦片直线穿过球面）
+                const { positions, texcoords, indices } = createGlobeGridGeometryData(wantSegments);
+                this._tileGeometry = new reshader.Geometry(
+                    {
+                        aPosition: positions,
+                        aTexCoord: texcoords
+                    },
+                    indices,
+                    undefined,
+                    {
+                        positionSize: 2,
+                        primitive: 'triangles'
+                    }
+                );
+                this._globeGridGeometry = true;
+            } else {
+                this._tileGeometry = new reshader.Geometry(
+                    {
+                        aPosition: positionData,
+                        aTexCoord: texCoords
+                    },
+                    4,
+                    0,
+                    {
+                        positionSize: 2,
+                        primitive: 'triangle strip'
+                    }
+                );
+                this._globeGridGeometry = false;
+            }
             const { regl, device } = this.context as any;
             this._tileGeometry.generateBuffers(regl || device);
             this._tileMeshes = [];
@@ -72,6 +183,11 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
     }
 
     clearStencil(parentContext: RenderContext) {
+        // globe：光栅不参与 stencil，且 stencil buffer 与 VT painter 共享，
+        // 清除会抹掉 VT 已写入的 tile stencil，跳过。
+        if (isGlobeRendering(this.getMap())) {
+            return;
+        }
         let fbo;
         if (parentContext && parentContext.renderTarget) {
             fbo = parentContext.renderTarget.fbo;
@@ -115,8 +231,99 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
         this._submitMeshes(parentContext);
     }
 
+    /**
+     * 释放瓦片 geometry（投影模式切换时重建：平面 4 顶点条带 ↔ globe 细分网格）。
+     * 同时清空已缓存 mesh 的 geometry 引用（mesh 按瓦片缓存，会继续引用旧 geometry），
+     * 下次 drawTile 时会按新 geometry 重建 mesh。
+     */
+    /**
+     * 释放单个瓦片在几何重建后不再可用的 mesh 与纹理（不销毁瓦片图像本身，瓦片仍在缓存中）。
+     *
+     * 【纹理必须归还纹理池，不能跟着 mesh 一起丢】与 deleteTile 的顺序保持一致：
+     *  1. saveTexture 把 Texture2D 交回 TexturePoolable（显存复用的唯一出口）；
+     *  2. 置空 material 上的纹理引用——material 里的 texture 由纹理池集中管理，
+     *     不能在 material.dispose 中销毁；
+     *  3. mesh.dispose。
+     * 此前这里直接 image.mesh.dispose() 后 delete image.texture：纹理既没回池也没销毁，
+     * 成了无主 GPU 对象。投影每切换一次（globe↔mercator）就对本渲染器缓存里的全部瓦片
+     * 走一遍（实测 72~128 张），频繁切换时持续泄漏显存，一段时间后渲染异常、整页卡死。
+     * （JS 堆上看不出来，所以按堆快照查不到。）
+     */
+    _releaseTileMeshAndTexture(image: any) {
+        if (!image) {
+            return;
+        }
+        // 顺序与 deleteTile 严格一致：先把纹理交回纹理池，再置空 material 上的引用
+        //（Material.dispose 会销毁所有带 dispose() 的 uniform，包括纹理），最后才 dispose。
+        const texture = image.texture;
+        if (texture) {
+            const cfg = texture.config;
+            if (cfg) {
+                if (cfg.data && (cfg.data as any).close) {
+                    cfg.data = null;
+                }
+                cfg.image = null;
+            }
+            this.saveTexture(texture);
+        }
+        const debugTexture = image.debugTexture;
+        if (debugTexture) {
+            const cfg = debugTexture.config;
+            if (cfg) {
+                if (cfg.data && (cfg.data as any).close) {
+                    cfg.data = null;
+                }
+                cfg.image = null;
+            }
+            this.saveTexture(debugTexture);
+        }
+        delete image.texture;
+        delete image.debugTexture;
+        const mesh = image.mesh;
+        if (mesh) {
+            // 纹理在 TexturePoolable 中集中管理，不能在 material.dispose 中销毁
+            mesh.material.set('baseColorTexture', null, false);
+            mesh.material.set('debugTexture', null, false);
+            mesh.material.dispose();
+            mesh.dispose();
+            delete image.mesh;
+        }
+    }
+
+    _disposeTileGeometry() {
+        if (this._tileGeometry) {
+            this._tileGeometry.dispose();
+            delete this._tileGeometry;
+        }
+        // 清空缓存 mesh 的 geometry 引用，避免继续使用已释放的 geometry。
+        // 下次 drawTile 时会按新 geometry 重建 mesh；瓦片纹理归还纹理池以便复用。
+        const cache = (this as any).tileCache;
+        if (cache && typeof cache.keys === 'function' && typeof cache.get === 'function') {
+            const keys = cache.keys();
+            for (let i = 0; i < keys.length; i++) {
+                const cached = cache.get(keys[i]);
+                this._releaseTileMeshAndTexture(cached && cached.image);
+            }
+        }
+        // tilesInView 里的瓦片同样要清（可能不在 cache 中）
+        if (this.tilesInView) {
+            for (const k of Object.keys(this.tilesInView)) {
+                const t = this.tilesInView[k];
+                this._releaseTileMeshAndTexture(t && t.image);
+            }
+        }
+        this._globeGridGeometry = undefined;
+    }
+
     _submitMeshes(parentContext) {
         const uniformValues = this._getUniformValues();
+        // [BISECT] mercator 下不混入 globe uniforms（保持与旧版一致的 props 结构）
+        if (!isGlobeRendering(this.getMap())) {
+            delete uniformValues['uGlobeMatrix'];
+            delete uniformValues['uGlobeTransition'];
+            delete uniformValues['uGlobeRadius'];
+            delete uniformValues['uGlobeHorizonPlane'];
+        }
         let fbo;
         if (parentContext && parentContext.renderTarget) {
             fbo = parentContext.renderTarget.fbo;
@@ -129,7 +336,9 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
     _getUniformValues() {
         const map = this.getMap();
         return {
-            'projViewMatrix': map.projViewMatrix
+            'projViewMatrix': map.projViewMatrix,
+            // globe：球面形变 uniforms（transition=0 时着色器 morph 早退）
+            ...getGlobeUniformValues(map)
         };
     }
 
@@ -412,6 +621,109 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
             mesh.setDefines({});
         }
 
+        // 【缩小方向反向 crossfade（maptalks 子瓦片到父瓦片的过渡实现）】
+        // 缩小时旧的**高层级子瓦片**走背景（child）pass。旧实现把它原样画到"新层级
+        // 瓦片全部就绪、背景整体撤除"为止，撤除那一帧整屏从旧层级硬切到新层级
+        // （实测连续跨 3 级缩回：单段 8 次亮度跳变、最大 23.2）。
+        // maptalks 通过反向过渡实现：旧子瓦片片元内 mix(旧子纹理, 新父纹理, t)，t 由 0 推进到 1，
+        // 推进期间子 mesh 不透明、到 1 后退出渲染。
+        // 本引擎的 image.frag 已是 mix(fadeParent, self, fadeMix)，数学上对称：
+        //   self = 旧子纹理，fadeParent = 新父纹理，fadeMix 由 1 递减到 0 即为反向 crossfade，
+        //   shader 无需改动。
+        // maptalks 的会话锚点在父级数据到达时建立：首次解析到已就绪的
+        // 新父级纹理时记录 startTs；此前子瓦片不透明原样绘制（与旧行为一致，无回归）。
+        // GlobalConfig.rasterReverseFade === false 关闭（回退为旧行为：子瓦片原样画到背景撤除）。
+        const reverseFade = (maptalks as any).GlobalConfig?.rasterReverseFade !== false;
+        // 【会话标记复位】瓦片不再处于"缩小过渡中的子瓦片"角色时（例如再次放大后
+        // 重新成为正常瓦片），清除 _reverseFadeDone 并注销保活登记，
+        // 保证它后续仍可正常参与渲染。
+        const inChildRole = !!(this.drawingChildTiles && tileInfo.z > this.getCurrentTileZoom());
+        if (!inChildRole) {
+            // 瓦片已不在"缩小过渡中的子瓦片"角色：清理残留的反向会话与保活登记
+            // （如用户在淡出途中又放大，它变回当前瓦片），避免登记泄漏与会话悬挂。
+            if (props._reverseFadeSession) {
+                this._releaseReverseFade(mesh, fadeGuard);
+                props._reverseFadeSession = null;
+                this._unregisterReverseFading(tileInfo.id);
+            }
+            if (props._reverseFadeDone) {
+                delete props._reverseFadeDone;
+                this._unregisterReverseFading(tileInfo.id);
+            }
+        }
+        if (reverseFade && inChildRole) {
+            let rf = props._reverseFadeSession as {
+                startTs: number,
+                parent: reshader.Texture2D | null,
+                parentGen: number | undefined,
+                offset: number[],
+                scale: number
+            } | null | undefined;
+            if (!rf && !props._reverseFadeDone) {
+                const parent = this._getCrossFadeParent(tileInfo);
+                if (parent) {
+                    rf = props._reverseFadeSession = {
+                        startTs: performance.now(),
+                        parent: parent.texture,
+                        parentGen: (parent.texture as any)._gen,
+                        offset: parent.offset,
+                        scale: parent.scale
+                    };
+                    // 【子瓦片保活】登记到基类：新层级瓦片加载完成后基类仍会把它
+                    // 纳入 childTiles，直到会话结束（maptalks 在淡出期间保留子瓦片）
+                    if (!(this as any)._reverseFadingChildren) {
+                        (this as any)._reverseFadingChildren = new Set();
+                    }
+                    (this as any)._reverseFadingChildren.add(tileInfo.id);
+                }
+            } else if (rf) {
+                // 会话内校验父级纹理存活：被销毁 / 被池回收复用则结束会话并退出渲染
+                const tex = rf.parent as any;
+                const dead = !tex || !tex.config || (fadeGuard && tex._gen !== rf.parentGen);
+                if (dead) {
+                    this._releaseReverseFade(mesh, fadeGuard);
+                    props._reverseFadeSession = null;
+                    props._reverseFadeDone = true;
+                    this._unregisterReverseFading(tileInfo.id);
+                    rf = null;
+                }
+            }
+            if (rf) {
+                const dur = this.layer.options['fadeDuration'] || 300;
+                const t = Math.min(1, Math.max(0, (performance.now() - rf.startTs) / dur));
+                if (t >= 1) {
+                    // 过渡完成：子瓦片内容已等于新父纹理，退出渲染集合
+                    this._releaseReverseFade(mesh, fadeGuard);
+                    props._reverseFadeSession = null;
+                    props._reverseFadeDone = true;
+                    this._unregisterReverseFading(tileInfo.id);
+                    return;
+                }
+                // 绑定父级纹理。define 由反向会话自己管理（_rfActive），
+                // 不借用放大方向的 _lastCrossFade，两套会话互不干扰。
+                if (!(props as any)._rfActive) {
+                    (props as any)._rfActive = true;
+                    (props as any)._rfParent = rf.parent;
+                    mesh.setDefines({ ...(mesh.getDefines ? mesh.getDefines() : {}), 'HAS_CROSSFADE': 1 });
+                    if (fadeGuard) {
+                        const tex = rf.parent as any;
+                        tex._fadeRefCount = (tex._fadeRefCount || 0) + 1;
+                    }
+                    const { device } = (this.context as any);
+                    mesh.setUniform('fadeParentTexture', rf.parent.getREGLTexture(device));
+                    mesh.setUniform('fadeParentOffset', rf.offset);
+                    mesh.setUniform('fadeParentScale', rf.scale);
+                }
+                // smoothstep 与基类 getTileFadingOpacity 同形；fadeMix 1 → 0
+                const mix = 1 - t * t * (3 - 2 * t);
+                mesh.setUniform('fadeMix', mix);
+                opacity = layerOpacity;
+                this._tileMeshes.push(mesh);
+                this.setToRedraw();
+                return;
+            }
+        }
+
         // Cache opacity per-mesh: only call material.set() when value actually changes.
         // Avoids triggering uniform dirty flags and recomputation every frame.
         // 逐网格缓存透明度：仅当值真正变化时才调用 material.set()，
@@ -427,6 +739,9 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
             props._lastIsCurrentTiles = isCurrent;
             mesh.setUniform('isCurrentTiles', isCurrent);
         }
+        // 【stencil 层级化】记录 pass 优先级，供 stencil ref 计算（见 _getCommandProps）：
+        // 当前瓦片 pass = 0，背景（父/子/快照）pass = 1。
+        props._stencilPassPriority = isCurrent ? 0 : 1;
         this._tileMeshes.push(mesh);
         // §25：opaque 补偿把 fadeProgress 置 1 后，仍需以 rawFadeProgress 续跑
         // 重绘，直到淡入状态机走完（否则补偿帧后无人触发 setToRedraw，
@@ -434,6 +749,44 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
         if (fadeProgress < 1 || (monotonic && rawFadeProgress < 1)) {
             this.setToRedraw();
         }
+    }
+
+    /** 注销子瓦片的反向淡出保活登记（会话结束 / 瓦片不再是子瓦片角色时调用） */
+    _unregisterReverseFading(tileId: string) {
+        const set = (this as any)._reverseFadingChildren as Set<string> | undefined;
+        if (set) {
+            set.delete(tileId);
+        }
+    }
+
+    /**
+     * 【缩小方向反向 crossfade】结束一次会话：解除 mesh 对新父级纹理的引用
+     * （uniform 置 null、移除 HAS_CROSSFADE define），§22 守护开启时同步递减
+     * 纹理引用计数，让其重新可被纹理池淘汰。
+     * 会话的父级引用记在 props._rfParent 上（与放大方向的 _lastFadeParent 分离，
+     * 两套会话不会同时存在于同一 mesh：放大作用于当前 pass，缩小作用于 child pass）。
+     */
+    _releaseReverseFade(mesh: reshader.Mesh, fadeGuard: boolean) {
+        const props = mesh.properties;
+        if (!(props as any)._rfActive) {
+            return;
+        }
+        if (fadeGuard) {
+            const tex = (props as any)._rfParent as any;
+            if (tex && tex._fadeRefCount > 0) {
+                tex._fadeRefCount--;
+            }
+        }
+        delete (props as any)._rfActive;
+        delete (props as any)._rfParent;
+        // 只移除 HAS_CROSSFADE，保留其他 define（如 HAS_DEBUG / HAS_GLOBE_MORPH）
+        const defs = Object.assign({}, mesh.getDefines ? mesh.getDefines() : {});
+        delete defs['HAS_CROSSFADE'];
+        mesh.setDefines(defs);
+        mesh.setUniform('fadeParentTexture', null);
+        mesh.setUniform('fadeParentOffset', null);
+        mesh.setUniform('fadeParentScale', null);
+        mesh.setUniform('fadeMix', null);
     }
 
     _getCrossFadeParent(tileInfo: Tile['info']): { texture: reshader.Texture2D, offset: number[], scale: number } | null {
@@ -524,6 +877,11 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
         const mesh = createImageMesh.call(this, this._tileGeometry, tileImage, tileInfo.extent2d, tileInfo.offset, scale, uniforms, tileInfo);
         const texture = mesh.material.get('baseColorTexture') as reshader.Texture2D;
         (tileImage as any).texture = texture;
+        // globe：瓦片级 mercator 归一化参数（per-mesh uniform）。
+        // 顶点着色器用「瓦片原点 + 局部坐标 × 缩放」还原 mercator 坐标，
+        // 避免用世界坐标（量级 1e5）在 float32 下产生边界错位。
+        // 光栅瓦片的 aPosition 是 [0,1]²，故 tileExtent 取 1。
+        mesh.setUniform('uGlobeTileMercator', getTileMercatorParams(tileInfo.x, tileInfo.y, tileInfo.z, 1));
         return mesh;
     }
 
@@ -610,12 +968,53 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
         };
         return {
             stencil: {
-                enable: true,
+                // globe：光栅球面瓦片**不参与 stencil**（maptalks 的球面光栅瓦片不带
+                // stencil，遮挡完全由地平线裁剪 Z + 深度测试承担）。光栅与 VT painter 共享
+                // GroupGLLayer 同一 _targetFBO 的 stencil buffer，VT 的 tile stencil 写入会让
+                // 光栅的 cmp/ref 比较被污染（表现为球面光栅整层不上屏）。
+                // mercator：保留原有 stencil 方案（瓦片 zoom 层叠 / 羽化时序）。
+                enable: () => !isGlobeRendering(this.getMap()),
                 func: {
                     cmp: '<=',
                     ref: (_, props) => {
-                        const ref = Math.abs(this.getCurrentTileZoom() - props.zoom);
-                        return ref;
+                        // globe：球面瓦片无平面层叠/羽化时序问题，统一 ref=0
+                        //（zpass replace 后写 0，后续 mesh ref=0<=0 通过）。
+                        // mercator：ref = |当前瓦片zoom − mesh.zoom|。
+                        // 防御：props.zoom 缺失时 ref=0（NaN 会让 stencil 比较
+                        // 恒 false，所有片元被拒——表现为整层白屏）。
+                        if (isGlobeRendering(this.getMap())) {
+                            return 0;
+                        }
+                        const z = props && props.zoom;
+                        if (z == null || isNaN(z)) {
+                            return 0;
+                        }
+                        // 【缩放闪烁修复·stencil 层级化（maptalks 按层级分配 ref）】
+                        // 旧实现 ref = |tileZoom - z|：z-1（父）与 z+1（子）的 ref 相同，
+                        // 缩小时"旧高层瓦片（快照）"与"低层父级"ref 相等，后画者会整片
+                        // 盖住先画者而不是只填空洞，层级切换时覆盖关系在帧间翻转。
+                        // maptalks 的 ref 按 z 顺序分配，保证
+                        // "高层级（精细）优先、低层级只填空洞"。
+                        // 本引擎的绘制顺序是「背景 pass（父/子/快照）先、当前瓦片 pass 后」，
+                        // 两个 pass 共用同一 stencil 且中途不清，因此 ref 取 **z 的减函数**：
+                        //   背景 z 低 → ref 大、先画并写入；当前瓦片 z 高 → ref 小，
+                        //   满足 cmp '<=' 通过并 replace 成小 ref，其后更粗的瓦片被拒绝。
+                        // 这样不论绘制顺序如何，覆盖关系恒为"层级高者胜"。
+                        // 同层级瓦片 ref 相同，行为与旧版一致（接缝处双重绘制不变）。
+                        // GlobalConfig.rasterStencilMonotonic === false 回退旧的绝对值方案。
+                        if ((maptalks as any).GlobalConfig?.rasterStencilMonotonic === false) {
+                            return Math.abs(this.getCurrentTileZoom() - z);
+                        }
+                        // 取值分区（stencil 8 位，帧首清为 255）：
+                        //   当前瓦片 pass：1..64   背景 pass：65..255
+                        // GL 语义 `ref <= 已写值 → 通过并写入 ref` 等价于"ref 最小者胜、与绘制
+                        // 顺序无关"。当前 pass 的 ref 恒小于背景 pass，因此当前瓦片总能覆盖
+                        // 背景（含缩小时旧的高层级子瓦片）；pass 内 ref = maxZoom − z + 1，
+                        // 层级越高（越精细）ref 越小、优先级越高，粗瓦片只填空洞。
+                        const maxZoom = this.layer.getMaxZoom ? (this.layer.getMaxZoom() || 0) : 0;
+                        const levelRef = Math.max(1, Math.min(64, Math.round(maxZoom - z) + 1));
+                        const pass = (props && props._stencilPassPriority) || 0;
+                        return pass === 0 ? levelRef : Math.min(255, 64 + levelRef);
                     }
                 },
                 op: {
@@ -641,10 +1040,24 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
             },
             viewport,
             polygonOffset: {
+                // globe：**当前级**瓦片 offset=0（不偏移），**非当前级**（父级/祖先级背景）
+                // 保留偏移。父级与子级瓦片贴在同一球面上，深度几乎相同，不偏移会互相
+                // 深度打架——缩放动画中父级（低 zoom）与子级（高 zoom）同帧绘制时，
+                // 子级像素被父级覆盖、父级像素被子级覆盖，呈阶梯状撕裂（z11 块叠在 z10
+                // 底图上）。当前级瓦片之间互不重叠，不加偏移：球面边缘深度梯度陡，偏移量
+                // 不一致会在瓦片边界产生竖向裂缝。
+                // mercator：全部启用原有偏移（瓦片 zoom 层叠 / 羽化时序）。
+                // regl 的 enable 不保证传入 props，故这里恒为 true，用 offset=0 表达「不偏移」。
                 enable: true,
                 offset: (_, props) => {
+                    const isCurrent = props && props.isCurrentTiles;
+                    if (isGlobeRendering(this.getMap()) && isCurrent) {
+                        offsetFactor.factor = 0;
+                        offsetFactor.units = 0;
+                        return offsetFactor;
+                    }
                     let polygonOffset = this.layer.getPolygonOffset();
-                    polygonOffset = props.isCurrentTiles ? polygonOffset : polygonOffset + 1;
+                    polygonOffset = isCurrent ? polygonOffset : polygonOffset + 1;
                     offsetFactor.factor = polygonOffset;
                     offsetFactor.units = polygonOffset;
                     return offsetFactor;
@@ -758,6 +1171,10 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
         super.clear();
     }
 }
+
+// 标记为「标准取图」实现（仅设置 crossOrigin + src，无自定义逻辑），
+// 参与跨图层在途请求共享，见 TileLayerRendererable#loadTile
+(TileLayerGLRenderer2.prototype.loadTileImage as any).isStandardTileImageLoader = true;
 
 maptalks.TileLayer.registerRenderer<typeof TileLayerGLRenderer2>('gl', TileLayerGLRenderer2);
 maptalks.TileLayer.registerRenderer<typeof TileLayerGLRenderer2>('gpu', TileLayerGLRenderer2);

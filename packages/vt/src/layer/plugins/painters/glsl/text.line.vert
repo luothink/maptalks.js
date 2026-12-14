@@ -85,6 +85,7 @@ uniform float textPitchFilter;
 #endif
 
 #include <vt_position_vert>
+#include <globe_vert>
 
 void main() {
     vec3 position = unpackVTPosition();
@@ -109,6 +110,7 @@ void main() {
         float isPitchWithMap = textPitchWithMap;
     #endif
     gl_Position = projViewModelMatrix * vec4(position, 1.0);
+    gl_Position = globe_morph(gl_Position, position.xy, mat4(1.0));
     float projDistance = gl_Position.w;
 
     float cameraScale = projDistance / cameraToCenterDistance;

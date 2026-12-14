@@ -85,6 +85,85 @@ class TileWorkerConnection extends Actor {
 }
 
 /**
+ * 跨图层共享的在途瓦片图片请求。
+ *
+ * 同一瓦片地址在引擎内只保留一份在途请求，
+ * 多个图层/样式引用同一个瓦片地址时不会各发一次。
+ * maptalks 中每个 TileLayer 有独立渲染器，底图层与注记层若配置了同一个
+ * urlTemplate（注记烤在栅格瓦片里的服务即如此），同一帧内会对同一 URL
+ * 各发一次请求，浏览器（HTTP/1.1 每主机 6 连接）不会替我们合并，
+ * 在途请求与排队时间都翻倍，表现为底图/注记出图慢、停顿后长时间缺块。
+ *
+ * 共享的是「网络响应」而不是位图：瓦片位图会被各渲染器 close()，
+ * 不能跨图层复用，所以每个使用方在请求完成后各自 createImageBitmap
+ * 得到自己的位图。
+ *
+ * 只合并「在途」请求；请求一旦结束即从表中移除，后续请求仍走浏览器 HTTP 缓存。
+ */
+type SharedTileImageEntry = {
+    img: HTMLImageElement;
+    promise: Promise<HTMLImageElement>;
+    users: number;
+    settled: boolean;
+};
+
+const sharedTileImageRequests = new Map<string, SharedTileImageEntry>();
+
+function acquireSharedTileImage(url: string, crossOrigin: string) {
+    const key = crossOrigin + '\n' + url;
+    let entry = sharedTileImageRequests.get(key);
+    if (!entry) {
+        const img = new Image();
+        entry = { img, users: 0, settled: false, promise: null };
+        entry.promise = new Promise<HTMLImageElement>((resolve, reject) => {
+            img.onload = () => {
+                if (entry.settled) {
+                    return;
+                }
+                entry.settled = true;
+                sharedTileImageRequests.delete(key);
+                resolve(img);
+            };
+            img.onerror = (e) => {
+                if (entry.settled) {
+                    return;
+                }
+                entry.settled = true;
+                sharedTileImageRequests.delete(key);
+                reject(e);
+            };
+        });
+        sharedTileImageRequests.set(key, entry);
+        if (!isNil(crossOrigin)) {
+            img['crossOrigin'] = crossOrigin;
+        }
+        img.src = url;
+    }
+    entry.users++;
+    let released = false;
+    const release = () => {
+        if (released) {
+            return;
+        }
+        released = true;
+        entry.users--;
+        if (entry.users > 0) {
+            return;
+        }
+        if (!entry.settled) {
+            // 最后一个使用方在请求完成前取消：终止网络请求，让出连接
+            sharedTileImageRequests.delete(key);
+            entry.settled = true;
+        }
+        // 无人再使用：释放该 Image 的解码位图
+        entry.img.onload = null;
+        entry.img.onerror = null;
+        entry.img.src = emptyImageUrl;
+    };
+    return { img: entry.img, promise: entry.promise, release };
+}
+
+/**
  * 瓦片图层的渲染器抽象类，实现瓦片的遍历功能，可以继承并实现 drawTile 等方法来实现瓦片图层渲染
  *
  * @english
@@ -192,12 +271,52 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             // pin 上限为缓存槽位的 20%（min 8 / max 32），
             // 内存预算驱逐仍然生效。
             if (GlobalConfig.zoomOutParentPin !== false) {
-                this.tileCache.setPinCheck((tile: Tile) => {
+                // 【大幅缩放防跳变】**栅格图层**的 pin 范围收紧为"与当前层级差 ≤ N 级"的祖先。
+                // 旧判定 z < tileZoom 对所有低层级一视同仁，而 LRUCache 的 pin 是
+                // 先到先得：z2/z3 这类首屏加载的整图概览瓦片最早进缓存、恒满足条件，
+                // 把 25 个名额**全部占满**（实测 pinnedByZ = {2:10, 3:15}），
+                // 真正会被用作背景的 z9~z12 一片都 pin 不上。
+                // 一次大幅放大随即驱逐 z6~z12 共 118 片（z11 占 51 片），
+                // _findParentTile 找不到近邻祖先，只能落到 z5/z7 的超粗层级——
+                // 放大 2^7 倍后是整片糊块，整屏亮度瞬间跳变（实测 111 → 253.7）。
+                // 背景应为"最近已加载祖先"，名额应优先留给近邻层级；
+                // 层级差超出范围的概览瓦片让出名额（_isProtected 会重新校验并自动解除）。
+                // 矢量瓦片图层保持原判定（z < tileZoom）：其 pin 的目的是避免缩小时
+                // 父级重新走网络 + 重新解析（见 §28），与栅格的背景语义不同，不在此改动。
+                const isRasterPin = !(this.layer as any)?.isVectorTileLayer;
+                const rasterAncestorGap = Math.max(1, Number(GlobalConfig.zoomOutParentPinMaxGap) || 3);
+                // pin 上限：矢量维持 20%（min 8 / max 32）；栅格提高到 50%——
+                // 近邻几级的视口瓦片就有数十片，25 个名额装不下。pinned 数会计入
+                // 动态扩容的 pinHeadroom，缓存会相应扩容给新层级腾位置；
+                // 内存预算驱逐仍然生效，不会无界增长。
+                const tileZoomGap = (tile: Tile): number => {
                     const info = tile && tile.info;
                     const z = info && info.z;
                     const curZ = this._tileZoom;
-                    return typeof z === 'number' && typeof curZ === 'number' && z < curZ;
-                }, Math.min(32, Math.max(8, Math.floor(this.tileCache.max * 0.2))));
+                    if (typeof z !== 'number' || typeof curZ !== 'number') {
+                        return NaN;
+                    }
+                    return curZ - z;
+                };
+                this.tileCache.setPinCheck((tile: Tile) => {
+                    const diff = tileZoomGap(tile);
+                    if (!(diff >= 1)) {
+                        return false;
+                    }
+                    // 栅格：只 pin 近邻祖先，名额不被最低层级独占
+                    if (isRasterPin) {
+                        return diff <= rasterAncestorGap;
+                    }
+                    return true;
+                },
+                    isRasterPin
+                        ? Math.max(16, Math.floor(this.tileCache.max * 0.5))
+                        : Math.min(32, Math.max(8, Math.floor(this.tileCache.max * 0.2))),
+                    // pin 优先级：层级差越小越优先（近邻祖先最可能被用作背景）。
+                    // LRUCache 的名额竞争原本是"先到先得"——z7/z8 这类较远祖先先被遍历到
+                    // 就占满名额，真正需要的 z11/z12 反而 pin 不上。设置优先级后，
+                    // 名额满时近邻祖先会替换掉最远的已 pin 条目。
+                    isRasterPin ? (tile: Tile) => tileZoomGap(tile) : undefined);
             }
             // 【§29】条数驱逐最小年龄保护：高 zoom 稳态（z17/pitch55）下每帧
             // ~115 次 add 触达超出有效槽位（max - pinned），同帧插入的父级/当前
@@ -318,9 +437,26 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                 if (!currentTiles) {
                     currentTiles = this._getTilesInCurrentFrame();
                     if (!currentTiles) {
-                        this._frameTiles = { empty: true, timestamp };
-                        this.completeRender();
-                        return;
+                        // 【缩放闪烁修复·空网格帧兜底】layer.getTiles() 偶发返回空网格
+                        // （目标层级刚跳变、以光标为中心缩放等边界组合）。
+                        // 旧实现把本帧标记为 empty 并直接 return —— **整层这一帧不绘制**，
+                        // 露出底下的白色背景，实测为单帧整屏白闪
+                        // （逐帧亮度 103 → 242 → 103，瓦片集合前后完全一致）。
+                        // 覆盖计算异常时保持上一帧的渲染集合。
+                        // 这里回退到上一帧已缓存的瓦片继续绘制（只画已加载的，不发请求），
+                        // 下一帧覆盖计算恢复后再正常调度。
+                        const fallback = this._getEmptyGridFallbackTiles();
+                        if (fallback) {
+                            currentTiles = fallback;
+                            // _getTilesInCurrentFrame 在空网格路径上清掉了这两个帧级状态，
+                            // 回退绘制仍要用它们（透明度/过滤器/坐标换算）
+                            this.layer._spatialRef = this.layer.getSpatialReference();
+                            this.map = map;
+                        } else {
+                            this._frameTiles = { empty: true, timestamp };
+                            this.completeRender();
+                            return;
+                        }
                     }
                     hasFreshTiles = true;
                     this._frameTiles = currentTiles;
@@ -333,6 +469,13 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             const { tiles, childTiles, parentTiles, placeholders, loading, loadingCount, missedTiles, incompleteTiles, panCoverageRisk } = currentTiles;
 
             this._drawTiles(tiles, parentTiles, childTiles, placeholders, context, missedTiles, incompleteTiles, panCoverageRisk);
+            // 【空网格帧兜底】记录本帧实际绘制的瓦片集合，供 getTiles() 偶发返回空网格的
+            // 那一帧沿用（见 _getEmptyGridFallbackTiles）
+            if (tiles && tiles.length) {
+                this._lastFrameCurrentTiles = tiles;
+                this._lastFrameParentTiles = parentTiles;
+                this._lastFrameChildTiles = childTiles;
+            }
             if (!loadingCount) {
                 if (!loading) {
                     const holdBackgroundOnSettle = !!(
@@ -445,9 +588,14 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                 // 扩容，是同帧驱逐churn的另一半根因。
                 const currentZoom = map && map.getZoom && map.getZoom() || 0;
                 const capMultiplier = currentZoom >= 15 ? 2.5 : (currentZoom >= 12 ? 2.0 : 1.5);
-                const maxCap = Math.max(baseMax, Math.ceil(baseMax * capMultiplier));
                 const headroom = Math.max(8, Math.ceil(baseMax / 4));
                 const pinHeadroom = accountPins ? pinnedCount : 0;
+                // 【上限必须能装下当前真实调度量】maxCap 原本只按 baseMax × 倍数算（z<12 时
+                // 128×1.5=192），是按平面模式的视口瓦片数定的。globe 高俯仰下真实可见瓦片
+                // 就有 ~251 块（z11.5 / pitch 71°），上限比需求还小 → 无论怎么扩容都装不下，
+                // 瓦片互相驱逐（thrashing），loadingCount 常年 12、一屏永远凑不齐。
+                // count 是本帧调度总数，上限至少要盖住它，否则动态扩容形同虚设。
+                const maxCap = Math.max(baseMax, Math.ceil(baseMax * capMultiplier), count + headroom + pinHeadroom);
                 const expectedMax = Math.min(count + headroom + pinHeadroom, maxCap);
                 if (expectedMax > this.tileCache.max) {
                     this.tileCache.setMaxSize(expectedMax);
@@ -468,8 +616,16 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             // 缺失瓦片候选按帧收集，在消耗 loadingLimit 预算之前
             // 按视口优先级排序。
             const missingCandidates: { tile: any, isParentTile: boolean, distance: number }[] = [];
+            // 【§48 最近父级垫底】z-1 未缓存父级的请求候选，独立预算、不占本级 loadingLimit
+            const underlayCandidates: { tile: any, isParentTile: boolean, distance: number }[] = [];
+            const parentUnderlay = GlobalConfig.tileParentUnderlay !== false &&
+                !(this.layer as any).isVectorTileLayer && !terrainTileMode;
+            const underlayBudget = Math.max(0, Number(GlobalConfig.tileParentUnderlayBudget) || 0);
             const preLoadingCount = this.markTiles();
             const loadingLimit = this._getLoadLimit();
+            // 【父级回退请求限深】未缓存祖先允许发请求的最大层级差（0 = 不限制）
+            const requestGapCfg = GlobalConfig.tileParentRequestMaxZoomGap;
+            const requestGap = typeof requestGapCfg === 'number' && requestGapCfg > 0 ? requestGapCfg : 0;
 
             const l = tileGrids.length;
             // !this._terrainHelper can't be deleted as parent tiles are part of terrain skin, maptalks/issues#608
@@ -485,21 +641,55 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                 missingTiles = [];
                 incompleteTiles = new Map();
             }
+            // 【§48 最近父级垫底】本帧视口网格内的本级瓦片 id 集合（跨所有 tileGrid），
+            // 供判断"z-1 父级的子节点是否在视口内"。
+            const gridTileIds: Record<string, 1> = {};
+            if (parentUnderlay) {
+                for (let gi = 0; gi < l; gi++) {
+                    const list = tileGrids[gi] && tileGrids[gi].tiles;
+                    if (!list) continue;
+                    for (let tj = 0; tj < list.length; tj++) {
+                        const t = list[tj];
+                        if (t && t.id) {
+                            gridTileIds[t.id] = 1;
+                        }
+                    }
+                }
+            }
 
             for (let i = 0; i < l; i++) {
                 const tileGrid = tileGrids[i];
                 const gridTiles = tileGrid['tiles'];
                 const rawParents = tileGrid['parents'] || EMPTY_ARRAY;
-                // §24 对标 mapbox：只保留与当前层级相近的已加载祖先用于背景/交叉淡入，
-                // 更深祖先（_coveredTiles 语义）不再作为独立 mesh 绘制。
+                // §24 只保留与当前层级相近的已加载祖先用于背景/交叉淡入，
+                // 更深祖先不再作为独立 mesh 绘制。
                 // 真机基线 z12→18.6 时 cascadeTiles 会生成 z5..z17 的整条链，
                 // z12 注记瓦片被放大 2^6 倍变成巨幅模糊字。
                 const maxBgGap = this._getMaxBackgroundZoomGap();
-                const parents = maxBgGap > 0 && rawParents.length ?
+                let parents = maxBgGap > 0 && rawParents.length ?
                     rawParents.filter(p => {
                         const z = p && p.z;
                         return !isNumber(z) || this._tileZoom - z <= maxBgGap;
                     }) : rawParents;
+                // 【最近祖先回退】
+                // layer.getTiles() 的金字塔是四叉树自顶向下细分的副产物：细分路径上的
+                // **每一层中间节点**都被收进 parents（真机 z14 视口：z7/z8/z9/z10 各 1 片 +
+                // z11×4 + z12×4，同一块屏幕被 6 个层级叠画）。后果：
+                //   1) 稳定帧仍叠画 12 片背景（本级 15 片已全覆盖）；
+                //   2) 缩放中背景层级在 z(n-2)↔z(n-6) 之间整批跳变（拼接缝、亮度跳变）；
+                //   3) 请求配额被远祖先占用，最近父级迟迟不到位。
+                // 采用的模型是：每个缺失的理想瓦片只取**一个**最近已加载祖先，
+                // "最精细者胜、粗者只填空洞"。据此对 parents 做收敛
+                // （见 _selectNearestAncestors）：按**已缓存状态**逐层判断——
+                //   · 某节点的 4 个子节点只要有一个可用（已缓存，或子节点自身也是
+                //     "将被请求的近父级"），父节点就不再单独保留；
+                //   · 否则保留该节点（已缓存的直接作背景；未缓存且层级差在
+                //     tileParentRequestMaxZoomGap 内的进入请求队列）。
+                // 收敛后 parents 只剩"覆盖缺失区域的最精细一层"，帧间层级稳定。
+                // 设 GlobalConfig.tileNearestAncestorFallback === false 回退旧的整条链。
+                if (GlobalConfig.tileNearestAncestorFallback !== false && parents.length > 1) {
+                    parents = this._selectNearestAncestors(parents);
+                }
                 // Always prioritize current-level tiles over parent fallback tiles.
                 // Loads center viewport tiles first; parent tiles are only used
                 // when already available or after current tiles have been requested.
@@ -542,9 +732,9 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
 
                                 if (this.isTileComplete(cached)) {
                                     tiles.push(cached);
-                                    //（tile_manager 的 retain 父级 + draw_raster
-                                    // 的父纹理垫底）：以下两类瓦片下方都需要保留最近已加载
-                                    // 的父级瓦片，否则会透出地图背景色：
+                                    //（保留最近已加载父级作为纹理垫底）：以下两类瓦片下方都需要
+                                    // 保留父级瓦片，否则会透出地图背景色：
+                                    // 具体包括：
                                     // 1) 正在淡入的当前瓦片 —— 让淡入混合发生在影像之上
                                     // 2) 加载失败的瓦片（loadTime === 0 标记 onTileError 缓存）
                                     //    errored 瓦片不可渲染（isRenderable
@@ -580,7 +770,44 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                                 parentTiles.push(cached);
                             }
                         } else {
-                            tileLoading = loading = true;
+                            // 【父级回退请求限深】
+                            // 未缓存的祖先瓦片：只有层级差在 tileParentRequestMaxZoomGap
+                            // 以内才发请求。更深的祖先（如 z11 视口下的 z4/z5）覆盖范围
+                            // 巨大、加载慢、对当前视口边际价值极低，且服务端常常没有该
+                            // 层级数据——旧实现一律请求，失败后每帧重新入队形成死循环
+                            // （tilesLoading 永不清零 → 静止时持续重绘 + 每帧多画数十片
+                            // 父级背景）。已缓存的祖先不受此限，仍可随时作为背景绘制。
+                            const gap = this._tileZoom - tile.z;
+                            let isRequestable = !isParentTile ||
+                                (requestGap > 0 ? gap <= requestGap : true);
+                            // 【§48 最近父级垫底】z-1 未缓存父级：只有当它的某个 z 级子节点
+                            // 在本帧视口网格内且此刻未缓存（本级确实缺这一块）时才请求，
+                            // 且走独立预算（见下方 underlayCandidates 消费段），不占本级配额。
+                            // 本级子节点已全覆盖（或一个都不在网格内）的 z-1 不请求——
+                            // 这是与 tileNearestParentAlways（全量请求）的本质区别，
+                            // 飞行动画/倾斜时请求数不会随层级翻倍。
+                            let isUnderlay = false;
+                            // 缩放进行中（飞行动画/滚轮）不为垫底发请求：层级每帧都在变，
+                            // 本层 z-1 请求到了也基本被越过（实测飞行动画 9 个层级每层多请求
+                            // ~7 块，几乎零收益）；只复用已缓存的 z-1。缩放停止后再为剩余
+                            // 缺失处精准请求——那才是用户盯着看、真正需要垫底的阶段。
+                            const underlayRequestAllowed = parentUnderlay && !(map && map.isZooming && map.isZooming());
+                            if (isRequestable && isParentTile && underlayRequestAllowed && gap === 1) {
+                                const need = this._parentUnderlayNeeded(tile, tileGrid, gridTileIds);
+                                if (need > 0) {
+                                    isUnderlay = true;
+                                    // 不把 loading 置真：垫底请求不阻塞本级 completeRender
+                                    tileLoading = loading = false;
+                                }
+                                isRequestable = need > 0;
+                            } else if (isRequestable && isParentTile && parentUnderlay && gap === 1) {
+                                // 缩放中：z-1 一律不请求（isRequestable=false），但 loading 不置真
+                                isRequestable = false;
+                                tileLoading = loading = false;
+                            }
+                            if (!isUnderlay) {
+                                tileLoading = loading = isRequestable;
+                            }
                             // Defer queue insertion until after all tiles have been
                             // visited. This lets us sort missing tiles by viewport
                             // priority (current before parent, center before edge)
@@ -588,12 +815,17 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                             // 推迟入队，直到所有瓦片访问完毕。
                             // 这样可以在消耗 loadingLimit 预算之前，按视口优先级
                             // （当前层优先于父级、中心优先于边缘）对缺失瓦片排序。
-                            if (!this._tileQueueIds.has(tile.id)) {
-                                missingCandidates.push({
+                            if (isRequestable && !this._tileQueueIds.has(tile.id)) {
+                                const candidate = {
                                     tile,
                                     isParentTile,
                                     distance: this._getTileDistanceToViewportCenter(tile, tileGrid)
-                                });
+                                };
+                                if (isUnderlay) {
+                                    underlayCandidates.push(candidate);
+                                } else {
+                                    missingCandidates.push(candidate);
+                                }
                             }
                         }
                     }
@@ -611,7 +843,29 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
 
                     if (terrainTileMode) continue;
                     if (isParentTile) continue;
-                    if (!tileLoading) continue;
+                    // 【缩小方向反向 crossfade·子瓦片保活】淡出期间保留
+                    // 子瓦片，避免反向淡出会话被掐断。
+                    // 旧逻辑只为"仍在加载"的本级瓦片找子级；新层级瓦片加载完成的瞬间
+                    // 它不再 loading，旧的高层级子瓦片立刻从 childTiles 消失——
+                    // 反向 crossfade 会话还没推进就被掐断，退回硬切。
+                    // 这里对本级瓦片额外检查：其子瓦片若正处在反向淡出会话中
+                    // （由 GL 渲染器登记在 _reverseFadingChildren），继续纳入 childTiles，
+                    // 直到会话结束（GL 侧淡出完成后自行注销）。
+                    if (!tileLoading) {
+                        const fadingChildren = this._reverseFadingChildren;
+                        if (fadingChildren && fadingChildren.size && !checkedTiles[tileId]) {
+                            checkedTiles[tileId] = 1;
+                            const kids = this._findChildTiles(tile);
+                            for (let ki = 0; ki < kids.length; ki++) {
+                                const kid = kids[ki];
+                                if (fadingChildren.has(kid.info.id) && !childKeys[kid.info.id]) {
+                                    childTiles.push(kid);
+                                    childKeys[kid.info.id] = 1;
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     if (checkedTiles[tileId]) continue;
 
                     checkedTiles[tileId] = 1;
@@ -688,12 +942,72 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                     // 缩小时先加载边缘瓦片（距离降序），填充新暴露的视口边缘。
                     return isZoomOut ? (b.distance - a.distance) : (a.distance - b.distance);
                 });
-                const maxNew = loadingLimit > 0 ? Math.max(0, loadingLimit - preLoadingCount[0]) : missingCandidates.length;
-                for (let i = 0; i < missingCandidates.length && (loadingLimit <= 0 || loadingCount < maxNew); i++) {
+                // 【已回退】曾试验"近父级优先请求"（近父级 → 本级 → 远祖先，带每帧
+                // 1/3 配额）：被配额跳过的近父级候选不入队，下一帧 getTiles() 又把它们
+                // 列为缺失，瓦片持续在途时形成"每帧重新收集 → 重新调度"的循环；
+                // 且父级抢在本级前占用浏览器每主机 ~6 个连接，连续缩放时每一级都要
+                // 先等一轮父级往返，本级出图被推迟（真机：缩放后持续掉帧、出图慢）。
+                // 近父级能更早铺底的收益不足以抵消这些代价，恢复"本级恒优先"。
+                // 【§48】本级预算不受在途 z-1 垫底请求挤占：preLoadingCount[0] 是 tilesLoading
+                // 总数（含上一帧入队的垫底），若直接相减会让垫底抢走本级槽位（实测本级
+                // 被挤到 q=6 而垫底占 5，par 仍为 0，比修复前更差）。垫底是 loadingLimit
+                // **之外**的额外槽位（上限 tileParentUnderlayBudget），本级恒享完整预算。
+                const underlayInFlight = parentUnderlay ? this._countUnderlayInFlight({}) : 0;
+                const maxNew = loadingLimit > 0 ? Math.max(0, loadingLimit - preLoadingCount[0] + underlayInFlight) : missingCandidates.length;
+                let candidateLimit = maxNew;
+                let i = 0;
+                for (; i < missingCandidates.length && (loadingLimit <= 0 || loadingCount < candidateLimit); i++) {
                     const { tile } = missingCandidates[i];
                     if (!this._tileQueueIds.has(tile.id)) {
+                        // 进入本级候选队列的节点不再是垫底（层级切换后同一节点角色会变）
+                        delete (tile as any).__underlay;
                         tileQueue[tile.id] = tile;
                         loadingCount++;
+                    }
+                }
+                // 【在途请求治理】并发预算不足时，中止已远离当前视口的陈旧在途请求
+                // 并用释放出的槽位继续入队更高优先级的候选。
+                // 远离视口的陈旧请求立即中止；
+                // 本引擎此前在平移期无条件保留所有在途请求，
+                // 快速平移时旧视口请求占满每主机 ~6 条 HTTP 连接，
+                // 当前视口瓦片排在连接池队尾——表现为出图慢、缺块。
+                // 缩放期的保留策略（防白屏闪动）不受影响，仅平移时触发。
+                if (loadingLimit > 0 && i < missingCandidates.length) {
+                    const freed = this._abortStaleInFlightRequests(tileGrids);
+                    if (freed > 0) {
+                        candidateLimit += freed;
+                        for (; i < missingCandidates.length && loadingCount < candidateLimit; i++) {
+                            const { tile } = missingCandidates[i];
+                            if (!this._tileQueueIds.has(tile.id) && !this._isLoadingTile(tile.id)) {
+                                tileQueue[tile.id] = tile;
+                                loadingCount++;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 【§48 最近父级垫底】z-1 未缓存父级按独立预算入队（本级候选已全部入队后才执行）：
+            //   · 预算 = tileParentUnderlayBudget − 本层在途/已入队的 z-1 父级数，默认 4；
+            //   · 不计入 loadingCount（不占本级 loadingLimit，也不让本级 completeRender 等它）；
+            //   · 填洞能力强的优先（缺失子节点多的 z-1 先请求）。
+            // 本级全部到达后，这些垫底瓦片若仍在途，由 retireTiles 正常清理。
+            if (underlayCandidates.length && underlayBudget > 0) {
+                // 只统计在途（上一帧已发出的）垫底；本帧 tileQueue 的本级候选不含 z-1
+                const inFlightUnderlay = parentUnderlay ? this._countUnderlayInFlight({}) : 0;
+                let slots = underlayBudget - inFlightUnderlay;
+                if (slots > 0) {
+                    // 缺失子节点数在收集时记在 tile.__underlayNeed 上（_parentUnderlayNeeded）
+                    underlayCandidates.sort((a, b) => ((b.tile.__underlayNeed || 0) - (a.tile.__underlayNeed || 0)) || (a.distance - b.distance));
+                    for (let ui = 0; ui < underlayCandidates.length && slots > 0; ui++) {
+                        const { tile } = underlayCandidates[ui];
+                        if (this._tileQueueIds.has(tile.id) || this._isLoadingTile(tile.id)) {
+                            continue;
+                        }
+                        // 显式标记为垫底请求：_countUnderlayInFlight 据此把它从本级预算中剔除
+                        tile.__underlay = true;
+                        tileQueue[tile.id] = tile;
+                        slots--;
                     }
                 }
             }
@@ -775,6 +1089,229 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             this.map = null;
             return {
                 childTiles, missedTiles, parentTiles, tiles, incompleteTiles: incompleteTiles && Array.from(incompleteTiles.values()), placeholders, loading, loadingCount, tileQueue, panCoverageRisk
+            };
+        }
+
+        /**
+         * 【§48 最近父级垫底】判断未缓存的 z-1 节点 parent 是否值得请求：
+         * 它的 4 个 z 级子节点中，落在**本帧视口网格内**且**此刻未缓存**的有几个。
+         * 返回该数量（0 = 本级在该处已全覆盖或子节点都不在视口内，无需垫底）。
+         * 只认"此刻已缓存"——正在加载的子节点这一帧还画不出来，仍需父级垫底。
+         * 结果缓存在 parent.__underlayNeed 供入队排序使用。
+         * @internal
+         */
+        _parentUnderlayNeeded(parent: any, tileGrid: any, gridTileIds: Record<string, 1>): number {
+            const layer = this.layer;
+            const cz = parent.z + 1;
+            let need = 0;
+            for (let dx = 0; dx < 2; dx++) {
+                for (let dy = 0; dy < 2; dy++) {
+                    const childId = layer._getTileId(parent.x * 2 + dx, parent.y * 2 + dy, cz);
+                    if (!gridTileIds[childId]) {
+                        continue;
+                    }
+                    if (!this.isTileCached(childId)) {
+                        need++;
+                    }
+                }
+            }
+            parent.__underlayNeed = need;
+            return need;
+        }
+
+        /**
+         * 【§48 最近父级垫底】统计本层当前在途的垫底请求数量（占独立预算）。
+         * 只认显式标记 info.__underlay：不能用「层级差 === 1」推断——飞行动画中
+         * _tileZoom 每帧变化，上一帧的本级请求到这一帧会被误判为垫底而从
+         * preLoadingCount 里扣除，导致本级超发（实测 cur=14~15 > limit 12）。
+         * @internal
+         */
+        _countUnderlayInFlight(tileQueue: Record<string, any>): number {
+            let n = 0;
+            for (const id in this.tilesLoading) {
+                const t = this.tilesLoading[id];
+                if (t && t.info && (t.info as any).__underlay) {
+                    n++;
+                }
+            }
+            if (tileQueue) {
+                for (const id in tileQueue) {
+                    const t = tileQueue[id];
+                    if (t && (t as any).__underlay) {
+                        n++;
+                    }
+                }
+            }
+            return n;
+        }
+
+        /**
+         * 【最近祖先回退】把 layer.getTiles() 给出的整条祖先链收敛为
+         * "覆盖缺失区域的最精细一层"。
+         *
+         * 采用的语义：每个缺失的理想瓦片只取一个最近已加载
+         * 祖先；已加载的子级优先于父级。本引擎的 parents 是
+         * 四叉树细分路径上每一层中间节点的集合，直接全部绘制会让同一区域被 6 个层级
+         * 叠画、且缩放时背景层级整批跳变。
+         *
+         * 算法（自细到粗）：某节点 z 的子节点（z+1）中，**落在视口网格内的那些**
+         * 若此刻**全部已缓存可用**，该节点就不单独保留——它的区域已被更精细的
+         * 瓦片完全覆盖。否则保留（已缓存的直接作背景填补未覆盖的角落，
+         * stencil 层级化保证它只画在空洞处；未缓存且层级差在
+         * tileParentRequestMaxZoomGap 内的进入请求队列）。
+         * "可用"只认**此刻已缓存**：正在加载 / 将要请求 的节点这一帧画不出来，
+         * 不能据此剔除更粗的已缓存祖先，否则那一帧没有任何背景。
+         * 只看网格内子节点：视口边缘的节点常只有 2~3 个子节点落在视口内，
+         * 网格外的与本帧画面无关。
+         *
+         * 这样：
+         *   · 稳定帧（本级全覆盖）→ z-1 节点因其网格内子节点（本级）全可用而被剔除，
+         *     逐级向上全部剔除 → parents 为空，不再叠画背景；
+         *   · 跳转/缩放中间帧 → 未加载的本级位置露出其最近的已缓存祖先；
+         *   · 帧间层级稳定：节点是否保留只取决于子节点的缓存状态，而缓存状态
+         *     单调（未加载→已加载），节点只会"从保留变为剔除"，不会来回翻转。
+         *
+         * @param parents  layer.getTiles() 给出的祖先节点（金字塔中间节点）
+         * @internal
+         */
+        _selectNearestAncestors(parents: any[]): any[] {
+            const layer = this.layer;
+            // 节点 id → 本轮"已可用"（此刻已缓存，会被绘制）。
+            // 注意：**正在加载 / 将要请求 的节点不计入**——它们这一帧还画不出来，
+            // 若据此剔除更粗的已缓存祖先，这一帧就没有任何背景（白块）。
+            const available: Record<string, 1> = {};
+            // 视口网格内出现过的节点 id（本级 + 祖先），用于判断"子节点是否在网格里"
+            const inGrid: Record<string, 1> = {};
+            for (let i = 0; i < parents.length; i++) {
+                const p = parents[i];
+                if (p && p.id) {
+                    inGrid[p.id] = 1;
+                }
+            }
+            const grids = this._frameTileGrids && this._frameTileGrids.tileGrids;
+            if (grids) {
+                for (let g = 0; g < grids.length; g++) {
+                    const list = grids[g] && grids[g].tiles;
+                    if (!list) continue;
+                    for (let i = 0; i < list.length; i++) {
+                        const t = list[i];
+                        if (!t || !t.id) continue;
+                        inGrid[t.id] = 1;
+                        // 本级瓦片：已缓存才"可用"；仅加载中不算（同上）
+                        if (this.isTileCached(t.id)) {
+                            available[t.id] = 1;
+                        }
+                    }
+                }
+            }
+            // 按层级从细到粗处理：z 大的先决定，供 z 小的判断子节点是否可用
+            const sorted = parents.slice().sort((a, b) => (b.z || 0) - (a.z || 0));
+            const keep: any[] = [];
+            for (let i = 0; i < sorted.length; i++) {
+                const node = sorted[i];
+                if (!node || !isNumber(node.z)) {
+                    keep.push(node);
+                    continue;
+                }
+                const cached = !!this.isTileCached(node.id);
+                // 该节点在网格内的子节点（z+1）是否**全部**已可用。
+                // 只看网格内的子节点：视口边缘的节点常只有 2~3 个子节点落在视口内，
+                // 网格外的子节点与本帧画面无关，不参与判断。
+                const cz = node.z + 1;
+                let inGridChildren = 0;
+                let allUsable = true;
+                for (let dx = 0; dx < 2 && allUsable; dx++) {
+                    for (let dy = 0; dy < 2; dy++) {
+                        const childId = layer._getTileId(node.x * 2 + dx, node.y * 2 + dy, cz);
+                        if (!inGrid[childId]) {
+                            continue;
+                        }
+                        inGridChildren++;
+                        if (!available[childId]) {
+                            allUsable = false;
+                            break;
+                        }
+                    }
+                }
+                // 网格内子节点存在且全部已可用 → 该节点区域被更精细的瓦片完全覆盖，不再绘制。
+                // （子节点一个都不在网格里时无法判断覆盖关系，保守保留。）
+                if (inGridChildren > 0 && allUsable) {
+                    continue;
+                }
+                keep.push(node);
+                if (cached) {
+                    available[node.id] = 1;
+                }
+            }
+            return keep;
+        }
+
+        /**
+         * 【缩放闪烁修复·空网格帧兜底】layer.getTiles() 返回空网格时，构造一份
+         * "沿用上一帧画面"的当前帧瓦片集合：只含仍有效的已缓存瓦片，不发起新请求。
+         * 候选顺序：上一帧的当前瓦片（优先，作为 tiles）→ 上一帧的父级/子级背景（作为 parentTiles）。
+         * 全部失效（如冷启动首帧就为空）时返回 null，由调用方走原来的 empty 流程。
+         * @internal
+         */
+        _getEmptyGridFallbackTiles() {
+            const tiles: any[] = [];
+            const parentTiles: any[] = [];
+            const seen: Record<string, 1> = {};
+            const pushValid = (tile: any, bucket: any[]) => {
+                if (!tile || !tile.info || seen[tile.info.id]) {
+                    return;
+                }
+                seen[tile.info.id] = 1;
+                if (this.isValidCachedTile(tile) && this.isTileComplete(tile)) {
+                    bucket.push(tile);
+                }
+            };
+            // 上一帧作为"当前瓦片"绘制的集合（draw 中记录）
+            const lastCurrent = this._lastFrameCurrentTiles;
+            if (lastCurrent && lastCurrent.length) {
+                for (let i = 0; i < lastCurrent.length; i++) {
+                    pushValid(lastCurrent[i], tiles);
+                }
+            }
+            // 没有记录时退回 tilesInView（retireTiles 会把上一帧视口内瓦片保留一段时间）
+            if (!tiles.length && this.tilesInView) {
+                for (const id in this.tilesInView) {
+                    pushValid(this.tilesInView[id], tiles);
+                }
+            }
+            const lastParents = this._lastFrameParentTiles;
+            const lastChildren = this._lastFrameChildTiles;
+            if (lastParents && lastParents.length) {
+                for (let i = 0; i < lastParents.length; i++) {
+                    pushValid(lastParents[i], parentTiles);
+                }
+            }
+            if (lastChildren && lastChildren.length) {
+                for (let i = 0; i < lastChildren.length; i++) {
+                    pushValid(lastChildren[i], parentTiles);
+                }
+            }
+            for (let i = 0; i < this._parentTiles.length; i++) {
+                pushValid(this._parentTiles[i], parentTiles);
+            }
+            for (let i = 0; i < this._childTiles.length; i++) {
+                pushValid(this._childTiles[i], parentTiles);
+            }
+            if (!tiles.length && !parentTiles.length) {
+                return null;
+            }
+            // 空网格帧不派发新请求：tileQueue 置空、loading 置 false
+            return {
+                tiles,
+                parentTiles,
+                childTiles: [],
+                placeholders: [],
+                loading: false,
+                loadingCount: 0,
+                tileQueue: {},
+                missedTiles: [],
+                incompleteTiles: [],
+                panCoverageRisk: false
             };
         }
 
@@ -972,7 +1509,25 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             // 宽限期内的旧瓦片背景会直接失效，导致"瓦片出现后闪一下就消失"。
             // 宽限期（onZoomEnd 后 500ms+）内同样允许注入保留的旧瓦片背景。
             const interactingOrVectorGrace = !!(map && map.isInteracting && map.isInteracting()) || inVectorGracePeriod;
-            if ((noFrameTiles || partialCoverageRisk || panCoverageRisk || vectorZoomCoverageRisk) && interactingOrVectorGrace) {
+            // 【缩放闪烁修复·背景来源单一化】
+            // 背景只有一个定义：缺失的理想瓦片的「最近已加载祖先」，
+            // 由金字塔关系直接得到，渲染集合不会在两种来源间切换。
+            // 本引擎的 parentTiles 已经是这个语义（_findParentTile / tileGrid.parents，
+            // 目标层级跳变时旧层级瓦片恰好就是新层级的父级，全部在其中）。
+            // 旧实现在此之上又把 childTiles 替换成"快照 / 稳定帧 / tilesInView"筛选出的
+            // stale 瓦片，而快照在目标层级跳变等时机会被清空再重建，
+            // 导致背景在「快照集合」与「金字塔祖先」之间逐帧切换
+            // （实测单轮缩放 snap 在 0↔49/61 之间翻转 3 次，每次全图亮度跳 ±24~28）。
+            // 统一模型下栅格图层缩放中不再做 stale 注入，背景只由 parentTiles 提供；
+            // 仅当当前帧没有任何本级瓦片且也没有金字塔祖先时（冷启动直接跳级等），
+            // 才回退到 stale 注入以防白屏。平移（panCoverageRisk）与矢量图层不受影响。
+            const zoomingNow = !!(map && map.isZooming && map.isZooming());
+            // 与 draw() 中的 unifiedFade 同一判定（本方法内 isRasterTileLayer 已定义）
+            const unifiedFadeForCoverage = isRasterTileLayer && GlobalConfig.rasterUnifiedFade !== false;
+            const rasterUnifiedSkipStale = unifiedFadeForCoverage && zoomingNow &&
+                !panCoverageRisk && !vectorZoomCoverageRisk &&
+                !(noFrameTiles && !(parentTiles && parentTiles.length) && !(childTiles && childTiles.length));
+            if ((noFrameTiles || partialCoverageRisk || panCoverageRisk || vectorZoomCoverageRisk) && interactingOrVectorGrace && !rasterUnifiedSkipStale) {
                 const staleTiles = [];
                 // 【性能】直接循环构建 Set，避免 `.map().filter()` 每帧产生两个中间数组。
                 const currentTileIds = new Set();
@@ -1186,6 +1741,16 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                 }
             }
             const currentTileCount = tiles ? tiles.length : 0;
+            // 【VT boot 提速（首屏瓦片就绪前不淡入并全速消费）】
+            // 首屏 boot 期标记：视口内首批 current 瓦片全部就绪（加载清零）之前，
+            // 消费队列与逐瓦片淡入走 boot 加速通道，缩短首屏出图完成时间。
+            // 15s 硬兜底：网络极慢时不再无限期占用加速通道。
+            if (this._firstPaintDone !== true) {
+                if ((tilesLoadingCount === 0 && currentTileCount > 0) ||
+                    (this._bootTimestamp && Date.now() - this._bootTimestamp > 15000)) {
+                    this._firstPaintDone = true;
+                }
+            }
             // 平移时保持当前瓦片的整体透明度为 1，仅通过每块瓦片相对父级/旧瓦片的
             // 淡入完成过渡。此前按覆盖率额外叠加 0.65～0.92 的全局透明度，会让不同
             // 到达时间的瓦片形成明暗拼图，并在加载结束时突然跳变。
@@ -1210,13 +1775,25 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             // （围绕旧视图中心捕获）无法覆盖以光标为中心的滚轮缩放
             // 新暴露的区域时，就会留下大洞。无条件保留父级回退。
             const backgroundParentSource = this._parentTiles;
-            const backgroundParentTiles = map && map.isZooming && map.isZooming() && backgroundParentSource && backgroundParentSource.length ?
-                (
-                    this._zoomTransitionDirection === -1 ?
-                        this._pickDirectionalSnapshotTiles(backgroundParentSource, isNumber(this._tileZoom) ? this._tileZoom : undefined).tiles :
-                        this._pickDominantZoomTiles(backgroundParentSource).tiles
-                ) :
-                backgroundParentSource;
+            // 【缩放闪烁修复·背景来源单一化】统一模型下父级背景不做"主层级"筛选：
+            // 旧实现缩放中只保留数量最多的一层祖先（_pickDominantZoomTiles /
+            // _pickDirectionalSnapshotTiles），目标层级跳变时"主层级"从 z(n-1) 翻到 z(n)，
+            // 背景集合整批更换。parentTiles 本身已是"每个缺失瓦片的最近已加载祖先"
+            // （按最近已加载祖先回退），多层级祖先共存时由 stencil 层级化保证精细者胜、
+            // 粗者只填空洞，不需要在这里筛选。
+            // 【整屏白闪修复】直接使用**当前帧**的 parentTiles，而不是 this._parentTiles：
+            // 后者在 draw() 收尾（无瓦片在加载时）会被清空，且仅在 drawStateKey 变化时
+            // 才重新赋值；目标层级跳变后的首个"无加载"帧里它恰好为空，
+            // 导致当前帧明明有 34 片父级瓦片却一片背景都不画 —— 画面只剩少量当前
+            // 瓦片，其余露出白底（实测逐帧亮度 112 → 228 → 114 的单帧整屏白闪）。
+            const backgroundParentTiles = unifiedFadeForCoverage ? parentTiles :
+                (map && map.isZooming && map.isZooming() && backgroundParentSource && backgroundParentSource.length ?
+                    (
+                        this._zoomTransitionDirection === -1 ?
+                            this._pickDirectionalSnapshotTiles(backgroundParentSource, isNumber(this._tileZoom) ? this._tileZoom : undefined).tiles :
+                            this._pickDominantZoomTiles(backgroundParentSource).tiles
+                    ) :
+                    backgroundParentSource);
             const backgroundLoadingCount = countKeys(this.tilesLoading);
             const backgroundEstimatedTargetTileCount = Math.max(
                 childTiles ? childTiles.length : 0,
@@ -1224,7 +1801,11 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                 currentTileCount
             );
             const backgroundCoverageRatio = backgroundEstimatedTargetTileCount ? currentTileCount / backgroundEstimatedTargetTileCount : 1;
-            const suppressChildBackgroundOnZoomOut = zoomingOutWithSnapshot &&
+            // 【统一淡入模型】子级背景不再被抑制：该抑制依赖"快照存在"这一前提
+            // （zoomingOutWithSnapshot），用于避免旧高层级瓦片与快照叠加。
+            // 统一模型没有快照，缩小时旧高层级子瓦片就是"最上层完整后代"背景
+            // （按最近已加载祖先回退），必须完整绘制；多层级共存由 stencil 层级化保证不叠加。
+            const suppressChildBackgroundOnZoomOut = !unifiedFadeForCoverage && zoomingOutWithSnapshot &&
                 !!(backgroundParentTiles && backgroundParentTiles.length) &&
                 (
                     currentTileCount === 0 ||
@@ -1314,33 +1895,35 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                 // Clear any pending fade-in (user started zooming again mid-fade)
                 // 清除任何待处理的淡入（用户在淡出中途再次开始缩放）
                 delete this._bgFadeInStart;
-            } else if (this._bgFadeOutStart != null && !this._bgFadeInStart) {
-                // ---- ZOOM ENDED: start fade-in ----
-                // ---- 缩放结束：开始淡入 ----
-                // Use renderer's stored opacity from the PREVIOUS frame (not the
-                // local variable which was just initialized to 1). This ensures the
-                // fade-in starts from the actual fade-out end-point (near 0).
-                // 使用渲染器上一帧存储的透明度（而非刚被初始化为 1 的局部变量）。
-                // 这确保淡入从淡出实际结束点（接近 0）开始。
-                this._bgFadeInStartValue = this._backgroundTileOpacity != null
-                    ? this._backgroundTileOpacity : 0;
-                this._bgFadeInStart = nowTs;
-            }
-
-            if (this._bgFadeInStart != null) {
-                // ---- FADE-IN active: bring background tiles back ----
-                // ---- 淡入进行中：将背景瓦片淡回 ----
-                const fadeElapsed = nowTs - this._bgFadeInStart;
-                const fadeProgress = Math.min(1, fadeElapsed / 80);
-                const from = this._bgFadeInStartValue != null ? this._bgFadeInStartValue : 0;
-                backgroundTileOpacity = from + (1 - from) * fadeProgress;  // from → 1
-                if (fadeProgress >= 1) {
-                    // Fade-in complete → return to idle
-                    // 淡入完成 → 回到空闲状态
-                    backgroundTileOpacity = 1;
-                    delete this._bgFadeOutStart;
-                    delete this._bgFadeInStart;
-                    delete this._bgFadeInStartValue;
+                delete this._bgFadeInStartValue;
+                delete this._bgSettleOutStart;
+            } else if (this._bgFadeOutStart != null) {
+                // ---- ZOOM ENDED: hold at the low floor, then fade OUT to 0 ----
+                // ---- 缩放结束：保持低透明度兜底，随后淡出至 0 ----
+                // 按父瓦片语义（父瓦片保留到新瓦片可渲染、fadeDuration
+                // 结束即移除）：缩放结束后旧 zoom 简化背景不再淡回 1.0 抢占视觉，
+                // 而是保持 0.15 作为防白兜底。仅两种结束方式：
+                // a) 新层级瓦片仍在加载（宽限期内）→ 持续保持 0.15；
+                // b) 新瓦片加载完成 / 宽限期结束（背景注入停止）→ 160ms 快速淡出到 0。
+                // 旧实现缩放一停就把简化背景淡回完全不透明并保持到宽限期结束，
+                // 是「缩放停了之后简化图形满屏滞留」观感的直接来源。
+                if (vectorZoomCoverageRisk) {
+                    // 新层级瓦片仍在加载：保持 0.15 低透明度防白兜底
+                    backgroundTileOpacity = 0.15;
+                } else {
+                    if (this._bgSettleOutStart == null) {
+                        this._bgSettleOutStart = nowTs;
+                    }
+                    const settleElapsed = nowTs - this._bgSettleOutStart;
+                    const settleProgress = Math.min(1, settleElapsed / 160);
+                    backgroundTileOpacity = 0.15 * (1 - settleProgress);  // 0.15 → 0
+                    if (settleProgress >= 1) {
+                        // Fade-out complete → return to idle
+                        // 淡出完成 → 回到空闲状态
+                        backgroundTileOpacity = 0;
+                        delete this._bgFadeOutStart;
+                        delete this._bgSettleOutStart;
+                    }
                 }
             }
 
@@ -1360,7 +1943,7 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                 // 导致背景透明度 0.72 → 0 后又立刻跳回 0.72，形成缩放期间的
                 // 周期性锯齿"闪屏"。现在改为只衰减一次并保持在 0，
                 // 直到不再满足 settle 条件才复位。
-            } else if (!isVectorZoomingWithBg && this._bgFadeInStart == null && this._bgFadeOutStart == null) {
+            } else if (!isVectorZoomingWithBg && this._bgSettleOutStart == null && this._bgFadeOutStart == null) {
                 delete this._backgroundSettleStart;
                 delete this._backgroundSettleUntil;
             }
@@ -1370,11 +1953,15 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                 const settleProgress = Math.min(1, Math.max(0, (nowTs - this._backgroundSettleStart) / settleDuration));
                 // Only let raster settle override if vector fade hasn't already set a value
                 // 仅当矢量淡变尚未设置值时，才允许栅格 settle 覆盖
-                if (!isVectorZoomingWithBg && this._bgFadeInStart == null && this._bgFadeOutStart == null) {
+                if (!isVectorZoomingWithBg && this._bgSettleOutStart == null && this._bgFadeOutStart == null) {
                     backgroundTileOpacity = Math.max(0, 0.72 * (1 - settleProgress));
                 }
             }
             const mapCanvas = map.getRenderer().canvas;
+            // 【统一淡入模型】栅格图层：屏幕每个像素只保留一层不透明 mesh，
+            // 过渡只走片元内 crossfade（详见 GlobalConfig.rasterUnifiedFade 注释）。
+            // 在此处声明，供下方背景绘制配额与淡入抑制两处判定共用。
+            const unifiedFade = isRasterTileLayer && GlobalConfig.rasterUnifiedFade !== false;
             let drawBackground = true;
             let frameTileState = mapCanvas._frameTileState;
             if (!frameTileState) {
@@ -1392,7 +1979,13 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             if (this.layer.constructor === TileLayer || this.layer.constructor === WMSTileLayer) {
 
                 // background tiles are only painted once for TileLayer and WMSTileLayer per frame.
-                if (!mustDrawBackgroundOnZoom &&
+                // 【统一淡入模型】背景是金字塔结构的一部分（精细者胜、粗者填空洞），
+                // 不再受"每帧背景绘制配额"节流：该配额按同一帧内各栅格图层的请求
+                // 先后分配，影像层/注记层/隐藏底图组的请求次序随加载状态变化，
+                // 超额的图层当帧跳过背景 → 画面在"有/无背景"之间逐帧跳
+                // （实测加载中(ld>0)与加载完成(ld=0)两种状态下整屏亮度差 ±12~22）。
+                if (!unifiedFade &&
+                    !mustDrawBackgroundOnZoom &&
                     !hasNoCurrentTiles &&
                     this._renderTimestamp === frameTileState.timestamp &&
                     frameTileState.count > map.options['tileBackgroundLimitPerFrame']) {
@@ -1410,7 +2003,7 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             const context = { tiles, parentTiles: this._parentTiles, childTiles: this._childTiles, parentContext };
             this.onDrawTileStart(context, parentContext);
 
-            // §24 对标 mapbox raster-fade-duration：
+            // §24 缩放期间逐瓦片淡入：
             // 旧实现在"缩放中 + 背景 settle"期间把 layer.options.fadeAnimation
             // 强制置 false，新瓦片瞬间全不透明上屏，放大时没有过渡。
             // 现在只有 settle 期（背景层 alpha 正在衰减）保持抑制以避免双重混合；
@@ -1419,15 +2012,40 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             // GlobalConfig.tileFadeOnZoom === false 时完全回退旧行为。
             const isZooming = !!(map && map.isZooming && map.isZooming());
             const isSettling = !!(this._backgroundSettleUntil ||
-                this._bgFadeOutStart != null || this._bgFadeInStart != null);
+                this._bgFadeOutStart != null || this._bgSettleOutStart != null);
             const isZoomingOrSettling = isZooming || isSettling;
+            // 【缩放闪烁修复·统一淡入模型】
+            // 栅格图层开启 rasterUnifiedFade 时（unifiedFade 已在上方声明），屏幕上每个
+            // 像素只保留一层不透明 mesh：
+            //   - 背景（父/子/快照）透明度恒为 1：它们只出现在新瓦片尚未覆盖的空洞处，
+            //     由 stencil 层级化保证不会被重复叠加；
+            //   - 当前瓦片不再乘 progressiveCurrentOpacity；
+            //   - 过渡完全交给片元内 crossfade（mix(子, 父, t)，权重和恒为 1）。
+            // 上面那段 settle / 两阶段衰减状态机保留不动（矢量图层仍依赖），
+            // 只是在栅格图层上不再让其结果参与最终透明度。
+            if (unifiedFade) {
+                backgroundTileOpacity = 1;
+                progressiveCurrentOpacity = 1;
+            }
             // Expose the zoom/settle state to the GL renderer so updateFilter can keep
             // a stable mipmap-linear filter during the transition.
             // 将缩放/settle 状态暴露给 GL 渲染器，使 updateFilter 在过渡期间
             // 保持稳定的 mipmap-linear 过滤器。
             this._isZoomingOrSettling = isZoomingOrSettling;
             const fadeOnZoom = GlobalConfig.tileFadeOnZoom !== false;
-            const suppressFadeAnimation = isSettling || (isZooming && !fadeOnZoom);
+            // 【VT boot 提速】首屏 boot 期（视口首批瓦片就绪前）抑制逐瓦片淡入，
+            // 新瓦片即时全不透明上屏（首屏瓦片就绪前不淡入），
+            // 消除首屏「瓦片逐片 300ms 淡入拉长首屏完成时间」的问题。
+            const bootFadeSuppress = this._firstPaintDone !== true &&
+                this._bootTimestamp && Date.now() - this._bootTimestamp <= 15000;
+            // 【统一淡入模型】栅格图层不再因 settle 抑制逐瓦片淡入：
+            // 旧实现在 settle 期把 fadeAnimation 置 false → 新瓦片硬切上屏，
+            // 目标层级跳变的瞬间整屏瓦片集合更换却没有任何过渡，是缩放闪烁的
+            // 另一根因。缩放中照常执行淡入（淡入进度纯时间驱动，
+            // 与相机状态无关）。这里保留 isZooming && !fadeOnZoom（显式关闭时）与
+            // 首屏 boot 抑制两项。
+            const suppressFadeAnimation = (unifiedFade ? false : isSettling) ||
+                (isZooming && !fadeOnZoom) || !!bootFadeSuppress;
             // 抑制期间 getTileFadingOpacity 只返回 1，不把 tileImage 永久标记为
             // fadeAnimationFinished，抑制结束后仍可继续淡入。
             this._suppressFadeAnimation = suppressFadeAnimation;
@@ -1605,6 +2223,83 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             return maxConcurrent > 0 && staticLimit > 0 ? Math.min(staticLimit, maxConcurrent) : (staticLimit || maxConcurrent);
         }
 
+        /**
+         * 【在途请求治理】平移交互期间，中止已远离当前视口的非 current 在途请求。
+         * 远离视口的陈旧请求立即中止；
+         * 仅在并发竞争时释放连接给当前视口瓦片：
+         * 每主机仅 ~6 条 HTTP/1.1 连接，旧视口的在途请求若一直保留，
+         * 当前视口瓦片会排在连接池队尾，表现为出图慢、缺块。
+         * 仅在平移（isInteracting 且非 isZooming）且存在并发竞争（调用方保证：
+         * 缺失候选超出 loadingLimit 预算）时执行；视口外判定含 2 个瓦片宽度
+         * 的缓冲——相机小幅回移时请求仍能命中，只有真正远离的请求才被中止。
+         * 缩放期的请求保留策略（防白屏闪动、父级背景）不受影响。
+         * 可通过 GlobalConfig.abortStaleInFlightOnPan = false 关闭。
+         * @returns 中止的在途请求数（即释放出的并发槽位数）
+         */
+        //@internal
+        _abortStaleInFlightRequests(tileGrids: any[]): number {
+            if (GlobalConfig.abortStaleInFlightOnPan === false) {
+                return 0;
+            }
+            const map = this.map || this.getMap();
+            if (!map || !map.isInteracting || !map.isInteracting()) {
+                return 0;
+            }
+            // 缩放期保留全部在途请求：目标层级请求中断重发会造成叠加闪动，
+            // 且缩放中视口变化是连续的，"视口外"判定不稳定。
+            if (map.isZooming && map.isZooming()) {
+                return 0;
+            }
+            // 仅栅格瓦片层：VT 层在 retireTiles 已有非 current 即中止的语义。
+            const layer = this.layer;
+            if (!layer || (layer as any).isVectorTileLayer) {
+                return 0;
+            }
+            if (!this.tilesLoading || !tileGrids || !tileGrids.length) {
+                return 0;
+            }
+            // 主网格是最后一个（绘制在最上层），其 extent 与 tile.extent2d
+            // 同处 2d 坐标空间（均由 PointExtent 组合）。
+            const mainGrid = tileGrids[tileGrids.length - 1];
+            if (!mainGrid || !mainGrid['extent']) {
+                return 0;
+            }
+            const refTile = mainGrid['tiles'] && mainGrid['tiles'][0];
+            const refExtent = refTile && refTile['extent2d'];
+            if (!refExtent) {
+                return 0;
+            }
+            const tileSize2d = Math.max(refExtent['xmax'] - refExtent['xmin'], refExtent['ymax'] - refExtent['ymin']);
+            const buffer = 2 * tileSize2d;
+            const view = mainGrid['extent'];
+            const xmin = view['xmin'] - buffer, xmax = view['xmax'] + buffer;
+            const ymin = view['ymin'] - buffer, ymax = view['ymax'] + buffer;
+            let freed = 0;
+            for (const id in this.tilesLoading) {
+                const t = this.tilesLoading[id];
+                if (!t || t.current || !t.info || !t.info.extent2d) {
+                    continue;
+                }
+                // terrain skin 瓦片的生命周期由 terrain 侧自管，不在此中止
+                if (t.info['skinY'] !== undefined) {
+                    continue;
+                }
+                const e = t.info.extent2d;
+                // 完全落在缓冲视口之外才中止：部分相交的瓦片平移后仍可能可见
+                const outside = e.xmax < xmin || e.xmin > xmax || e.ymax < ymin || e.ymin > ymax;
+                if (!outside) {
+                    continue;
+                }
+                if (t.image) {
+                    this.abortTileLoading(t.image, t.info);
+                }
+                this.deleteTile(t);
+                this.removeTileLoading(t.info);
+                freed++;
+            }
+            return freed;
+        }
+
         //@internal
         _isLoadingTile(tileId: TileId): boolean {
             return !!this.tilesLoading[tileId];
@@ -1648,6 +2343,15 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                 this.loadTileBitmap(tile['url'], tile, onLoad, onError);
             } else if (this._tileImageWorkerConn && this.loadTileImage === this.constructor.prototype.loadTileImage) {
                 this._fetchImage(tileImage, tile);
+            } else if (GlobalConfig.tileRequestSharing !== false && this._canShareTileImageRequest()) {
+                // 标准 Image 取图 + 跨图层请求共享（见 acquireSharedTileImage）
+                const tileSize = this.layer.getTileSize(tile.layer);
+                // tileImage 仅为本图层持有的占位 Image，真正的请求由共享入口发出，
+                // 因此单个图层的 abort 不会打断其它图层正在使用的请求。
+                tileImage = new Image() as Tile['image'];
+                (tileImage as any).width = tileSize['width'];
+                (tileImage as any).height = tileSize['height'];
+                this._loadTileImageShared(tileImage, tile);
             } else {
                 // Use fetch + createImageBitmap to avoid double Image+ImageBitmap memory
                 // Image.decode() holds decoded RGBA bitmap (~256KB per 256x256 tile) in CPU memory.
@@ -1729,6 +2433,50 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             }
         }
 
+        //@internal
+        _canShareTileImageRequest(): boolean {
+            // 仅对「标准取图」实现（设置 crossOrigin + src，无自定义逻辑）启用共享。
+            // 覆写了 loadTileImage 自行取图的渲染器（自定义请求头/鉴权等）保持原路径。
+            const loadTileImage: any = this.loadTileImage;
+            return !!(loadTileImage && loadTileImage.isStandardTileImageLoader);
+        }
+
+        //@internal
+        _loadTileImageShared(tileImage: Tile['image'], tile: Tile['info']) {
+            const crossOrigin = this.layer.options['crossOrigin'];
+            const shared = acquireSharedTileImage(tile.url, !isNil(crossOrigin) ? crossOrigin : '');
+            let cancelled = false;
+            const release = () => {
+                if (!cancelled) {
+                    cancelled = true;
+                    shared.release();
+                }
+            };
+            (tileImage as any).__cancelSharedImage = release;
+            shared.promise.then((loaded) => {
+                if (cancelled) {
+                    release();
+                    return;
+                }
+                if (typeof createImageBitmap === 'function') {
+                    createImageBitmap(loaded).then(imagebit => {
+                        release();
+                        this.onTileLoad(imagebit as TileImage, tile);
+                    }).catch((error) => {
+                        release();
+                        console.error(error);
+                        this.onTileError(tileImage, tile, error);
+                    });
+                } else {
+                    release();
+                    this.onTileLoad(loaded as unknown as Tile['image'], tile);
+                }
+            }, (err) => {
+                release();
+                this.onTileError(tileImage, tile, err);
+            });
+        }
+
         loadTileImage(tileImage, url: string, tile: Tile['info']) {
             const crossOrigin = this.layer.options['crossOrigin'];
             if (!isNil(crossOrigin)) {
@@ -1749,6 +2497,12 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                 }
             }
             if (!tileImage) return;
+            // 共享请求：仅退出本次共享，其它图层仍在使用的请求不受影响
+            if ((tileImage as any).__cancelSharedImage) {
+                const cancel = (tileImage as any).__cancelSharedImage;
+                (tileImage as any).__cancelSharedImage = null;
+                cancel();
+            }
             if (tileImage instanceof Image) {
                 // 【P0-4】幂等保护：同一 Image 实例的重复 abort 直接跳过。
                 // 每次 loadTile 都会 new Image()（实例不复用），该标志不会
@@ -1846,16 +2600,19 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             const _consumeGraceNow = now();
             if (this._vtZoomEndGraceUntil && _consumeGraceNow >= this._vtZoomEndGraceUntil) {
                 // 宽限期动态延长防止缩放 stop 后旧 zoom 背景立即消失（突然白屏）。
-                // 硬上限 600ms：从缩放结束起最多保留旧背景 600ms，
-                // 600ms 后即使 tilesLoading 非空（网络慢/缓存 miss），也强制退出宽限期，
+                // 硬上限 1200ms：从缩放结束起最多保留旧背景 1200ms，
+                // 超时后即使 tilesLoading 非空（网络慢/缓存 miss），也强制退出宽限期，
                 // 避免"简化图形暂留时间过长"。
+                // （上限从 600ms 放宽到 1200ms：背景淡变改为保持 0.15 低透明度
+                // 兜底后，更长的保留不再形成"满屏简化图形"，反而为慢瓦片提供
+                // 防白兜底；配合 boot/grace 消费加速，新瓦片通常远早于上限就绪。）
                 // P0 修复：目标 zoom 与旧瓦片差距 >= VT_STALE_ZOOM_GAP_MAX 时
                 // （服务该层级无数据），旧瓦片无保留价值，直接退出宽限期。
                 const graceStart = this._vtZoomEndGraceStart || this._vtZoomEndGraceUntil;
                 if (this._vtStaleZoomGapTooLarge()) {
                     delete this._vtZoomEndGraceUntil;
                     delete this._vtZoomEndGraceStart;
-                } else if (countKeys(this.tilesLoading) && (_consumeGraceNow - graceStart) < 600) {
+                } else if (countKeys(this.tilesLoading) && (_consumeGraceNow - graceStart) < 1200) {
                     this._vtZoomEndGraceUntil = _consumeGraceNow + 200;
                 } else {
                     delete this._vtZoomEndGraceUntil;
@@ -1880,16 +2637,34 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                     baseLimit = Math.ceil(baseLimit * zoomOutConsumeMultiplier);
                 }
             }
+            // 【VT 专项（缩放过渡期间提高新瓦片消费速度）】
+            // 矢量瓦片在缩放中/宽限期/首屏 boot 期，每帧消费下限提高到 8 片：
+            // VT 默认 tileLimitPerFrame=1，zoom>14 大数据下「旧简化背景逐帧被
+            // 1 片/帧的替换速度」拖到秒级。时间预算（下方 consumeTimeBudget）
+            // 仍对单帧工作量硬性封顶，条数下限不会造成主线程失控。
+            const isVTLayer = !!(this.layer && this.layer.isVectorTileLayer);
+            const vtBoost = isVTLayer && hasLayerLimit && baseLimit > 0 &&
+                (this._firstPaintDone !== true || inVectorGracePeriod ||
+                    !!(map && map.isZooming && map.isZooming()));
+            if (vtBoost) {
+                baseLimit = Math.max(baseLimit, 8);
+            }
             // 硬上限：无论倍率如何叠加，单帧消费量都必须有界，
             // 防止异常配置（图层/全局值过大）导致单帧上传数百张瓦片而卡死主线程。
             const consumeCeiling = Math.max(32, (GlobalConfig.maxTilesPerFrame || 32) * 2);
             const limit = baseLimit > 0 ? Math.min(baseLimit, consumeCeiling) : baseLimit;
             const queue = this._tileQueue;
-            // §24 帧时间预算（对标 mapbox pauseable_placement 的 2ms 预算）：
+            // §24 帧时间预算（单帧 2ms）：
             // 放大瞬间 2 张栅格图层可在数帧内到达 100+ 瓦片，仅按条数截断
             // 仍会把 createImageBitmap / texImage2D / mesh 创建压进同一帧。
             // 超过预算即把剩余瓦片留到下一帧，setToRedraw 续跑。
-            const consumeTimeBudget = GlobalConfig.maxTileConsumeTimePerFrame;
+            const consumeTimeBudgetBase = GlobalConfig.maxTileConsumeTimePerFrame;
+            // VT 缩放/宽限期/boot 期消费时间预算加倍（4ms → 8ms）：VT 单瓦片
+            // mesh 构建较重，4ms 预算下每帧经常只够 1 片，是简化背景滞留的另一
+            // 个瓶颈；非交互期加倍不影响交互流畅度（isZooming 时也在缩放手势内，
+            // 8ms 仍在 60fps 预算内）。
+            const consumeTimeBudget = consumeTimeBudgetBase > 0 && vtBoost ?
+                consumeTimeBudgetBase * 2 : consumeTimeBudgetBase;
             const consumeDeadline = consumeTimeBudget > 0 ? now() + consumeTimeBudget : 0;
 
             // P0: Sort queue for consumption priority.
@@ -2686,6 +3461,21 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                     dominantZoom: dominantCurrent.dominantZoom
                 };
             }
+            // 【缩放闪烁修复·快照粘性】上面各分支都没选出背景瓦片时（目标层级刚跳变、
+            // current 被新层级过滤后不足刷新阈值、stable-frame 按新层级挑选主层级为空），
+            // 旧实现返回 EMPTY_ARRAY → 快照被清空 → 背景源退回未筛选的 tilesInView。
+            // 「有快照 / 无快照」两种背景的瓦片集合与缩放比例完全不同，整屏亮度在
+            // 相邻帧间来回跳（实测单轮缩放 snap 在 0↔49/61 之间翻转 3 次，
+            // 每次全图亮度跳变 ±24~28）。
+            // 缩放期间背景源一旦确定就保持稳定，新瓦片逐块淡入覆盖其上，
+            // 背景本身不在帧间切换。这里只要上一帧快照仍有效就继续沿用。
+            if (zooming && isRasterTileLayer && dominantPreviousSnapshot.tiles.length) {
+                return {
+                    tiles: dominantPreviousSnapshot.tiles.slice().sort(this._compareTiles),
+                    source: 'previous-snapshot',
+                    dominantZoom: dominantPreviousSnapshot.dominantZoom
+                };
+            }
             return {
                 tiles: dominantCached.tiles.length ? dominantCached.tiles.slice().sort(this._compareTiles) : EMPTY_ARRAY,
                 source: stableTiles && stableTiles.length ? 'stable-frame' : 'cached-dominant',
@@ -2798,8 +3588,7 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             // 画成不透明，就必须永久收敛为淡入完成——否则抑制结束后
             // （isSettling 由 true→false）`now() - loadTime` 仍可能小于
             // fadeDuration，alpha 会从 1 掉回 rawFadeProgress（真机 A/B 抓到
-            // op 1→0 / 1→0.828 的黑闪）。这与 mapbox 单调 u_fade_t 一致：
-            // 淡入进度只增不减，不因过渡态边界回退。
+            // op 1→0 / 1→0.828 的黑闪）。淡入进度只增不减，不因过渡态边界回退。
             // tileFadeMonotonic === false 时回退 §24 行为（不标 finished）。
             if (this._suppressFadeAnimation) {
                 if (GlobalConfig.tileFadeMonotonic !== false) {
@@ -2896,14 +3685,15 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             // (hard cap at 3.5s after the original grace start to bound memory).
             const _graceNow = now();
             if (!force && isVectorTileLayer && this._vtZoomEndGraceUntil && _graceNow >= this._vtZoomEndGraceUntil) {
-                // 硬上限 600ms，与 _consumeTileQueue 保持一致。
+                // 硬上限 1200ms，与 _consumeTileQueue 保持一致（背景保持 0.15
+                // 低透明度兜底后放宽上限，不再形成"满屏简化图形"）。
                 // P0 修复：目标 zoom 与旧瓦片差距 >= VT_STALE_ZOOM_GAP_MAX 时
                 // （服务该层级无数据），旧瓦片无保留价值，直接退出宽限期。
                 const graceStart = this._vtZoomEndGraceStart || this._vtZoomEndGraceUntil;
                 if (this._vtStaleZoomGapTooLarge()) {
                     delete this._vtZoomEndGraceUntil;
                     delete this._vtZoomEndGraceStart;
-                } else if (countKeys(this.tilesLoading) && (_graceNow - graceStart) < 600) {
+                } else if (countKeys(this.tilesLoading) && (_graceNow - graceStart) < 1200) {
                     this._vtZoomEndGraceUntil = _graceNow + 200;
                 } else {
                     delete this._vtZoomEndGraceUntil;
@@ -2933,7 +3723,16 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                 if (preserveLoadingOnRasterZooming) {
                     // 对 raster 底图的缩放阶段，尽量不要打断已发出的目标层级请求。
                     // 目标层级继续后台加载，由独立 snapshot 托底承接显示。
-                    continue;
+                    // 【§48 豁免】被越过 ≥2 级的旧在途请求（如飞行动画 z5→z11 期间
+                    // 滞留的 z5/z8 请求）到达后既不会被绘制（maxBackgroundTileZoomGap
+                    // 过滤 + _selectNearestAncestors 剔除），却把 12 个槽位占满数秒，
+                    // 当前层级 q=0、注记层整段空白（慢网实测 t=6.2s→9.2s 持续 3s）。
+                    // 这些请求允许被 abort 让出槽位；当前层与最近父级仍完整保留。
+                    if (tile.current || !(GlobalConfig.tileAbortStaleZoomLoading !== false &&
+                        isNumber(this._tileZoom) && tile.info && isNumber(tile.info.z) &&
+                        this._tileZoom - tile.info.z >= 2)) {
+                        continue;
+                    }
                 }
                 if (preserveLoadingOnVectorZooming) {
                     // 对 VT 图层，缩放期间优先保留已发出的加载请求，

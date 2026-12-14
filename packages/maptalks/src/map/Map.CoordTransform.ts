@@ -282,6 +282,10 @@ Map.include(/** @lends Map.prototype */{
     coordinateToContainerPointAtRes: function () {
         const COORD = new Coordinate(0, 0);
         return function (coordinate, res, out) {
+            // globe 投影下坐标到屏幕走球面正投影
+            if (this._globeTransition > 0 && this._sphereCoordToContainerPoint) {
+                return this._sphereCoordToContainerPoint(coordinate, out);
+            }
             const pCoordinate = this.getProjection().project(coordinate, COORD);
             return this._prjToContainerPointAtRes(pCoordinate, res, out, pCoordinate.z);
         };
@@ -315,6 +319,10 @@ Map.include(/** @lends Map.prototype */{
     containerPointToCoordinate: function () {
         const COORD = new Coordinate(0, 0);
         return function (containerPoint, out) {
+            // globe 投影下屏幕到坐标走球面射线求交
+            if (this._globeTransition > 0 && this._containerPointToSphereCoord) {
+                return this._containerPointToSphereCoord(containerPoint, out);
+            }
             const pCoordinate = this._containerPointToPrj(containerPoint, COORD);
             return this.getProjection().unproject(pCoordinate, out);
         };

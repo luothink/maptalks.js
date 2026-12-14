@@ -110,6 +110,7 @@ uniform float layerScale;
 uniform float isRenderingTerrain;
 
 #include <vt_position_vert>
+#include <globe_vert>
 
 varying float vIsText;
 #ifndef PICKING_MODE
@@ -209,6 +210,9 @@ void main() {
 
     gl_Position = projViewModelMatrix * positionMatrix * vec4(position, 1.0);
     float projDistance = gl_Position.w;
+    // globe：锚点的球面裁剪坐标（在本文件后续所有 gl_Position 覆盖之前算好，
+    // 末尾用「平面最终位置 − 平面锚点」的增量叠加到球面锚点上）
+    vec4 globeAnchorFlat = projViewModelMatrix * positionMatrix * vec4(position, 1.0);
 
     float perspectiveRatio;
     if (isRenderingTerrain == 1.0 && isPitchWithMap == 1.0) {
@@ -306,8 +310,12 @@ void main() {
     if (isText > 0.5) {
         gl_Position.xy += vec2(myTextDx, -myTextDy) * 2.0 / canvasSize * projDistance;
     } else {
-        gl_Position.xy += vec2(myMarkerDx, -myMarkerDy) * 2.0 / canvasSize * projDistance;;
+        gl_Position.xy += vec2(myMarkerDx, -myMarkerDy) * 2.0 / canvasSize * projDistance;
     }
+
+    // globe：把「平面最终位置 − 平面锚点」的裁剪空间增量叠加到球面锚点上，
+    // 使图标/文字随球面弯曲，而屏幕空间偏移与透视缩放保持平面语义
+    gl_Position = globe_morphWithOffset(gl_Position, globeAnchorFlat, position.xy, positionMatrix);
 
     #ifndef PICKING_MODE
         if (isPitchWithMap == 0.0) {
