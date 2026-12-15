@@ -1112,11 +1112,16 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
         const budget = new Map();
         const budgetEnabled = maptalks.GlobalConfig.terrainSkinRequestBudget !== false;
         for (let i = 0; i < queue.length; i++) {
-            const { renderer, tileInfo } = queue[i];
-            if (!renderer || !tileInfo) {
+            // 队列项携带 skinLayer/skinTile 原始引用；判重与预算只依赖 skinTile.id，
+            // 通过准入后再由 _loadSkinRequest 构造真正入队的 tileNode。
+            // The queue item carries raw skinLayer/skinTile references; dedup and budget
+            // only need skinTile.id, and the actual tileNode is built by _loadSkinRequest
+            // after the item passes admission.
+            const { renderer, skinLayer, skinTile } = queue[i];
+            if (!renderer || !skinTile) {
                 continue;
             }
-            const id = tileInfo.id;
+            const id = skinTile.id;
             if (issued.has(id) ||
                 (renderer.tilesLoading && renderer.tilesLoading[id]) ||
                 (renderer._tileQueueIds && renderer._tileQueueIds.has(id))) {
@@ -1139,8 +1144,27 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
                 budget.set(renderer, allow - 1);
             }
             issued.add(id);
-            renderer.loadTileQueue([tileInfo]);
+            this._loadSkinRequest(renderer, skinLayer, skinTile);
         }
+    }
+
+    /**
+     * 【§41 蒙皮请求延迟构造】只有在请求真正被准入（未被预算/判重刷掉）后，
+     * 才做投影解析、extent 计算与 URL 构造，创建 tileNode 并入队。
+     * 此前这些工作是在遍历中即时完成的——大量最终被预算丢弃的候选也要付出
+     * getResolution/createTileNode 的开销，属于纯浪费。
+     * Build the tileNode (projection, extent, URL) only after a request is actually
+     * admitted (not dropped by budget/dedup). Previously this work was done inline
+     * during traversal, so every candidate that was ultimately dropped by the budget
+     * still paid the getResolution/createTileNode cost — pure waste.
+     */
+    _loadSkinRequest(renderer, layer, tile) {
+        // Projection, extent and URL construction are only needed for admitted requests.
+        const res = layer.getSpatialReference().getResolution(tile.z);
+        const node = layer.createTileNode(tile.x, tile.y, tile.z, tile.x, tile.y, res, 0, null, null, tile.id);
+        node.offset = tile.offset;
+        node.skinY = tile.skinY;
+        renderer.loadTileQueue([node]);
     }
 
     /**
@@ -1357,12 +1381,6 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
                     if ((!tilesLoading || !tilesLoading[skinTile.id]) && !renderer._tileQueueIds.has(skinTile.id)) {
                         // 本次入队：之后它处于在途状态，值得等
                         pending = true;
-                        const res = skinLayer.getSpatialReference().getResolution(skinTile.z);
-                        const tileInfo = skinLayer.createTileNode(
-                            skinTile.x, skinTile.y, skinTile.z, skinTile.x, skinTile.y, res, 0, null, null, skinTile.id
-                        );
-                        tileInfo.offset = skinTile.offset;
-                        tileInfo.skinY = skinTile.skinY;
                         if (maptalks.GlobalConfig.terrainSkinRequestPriority !== false) {
                             // 【§41 蒙皮请求调度】不再在遍历中即时无限量发出：
                             // 旧实现按「地形瓦片 × 图层」遍历顺序一次性发起全部缺失
@@ -1379,9 +1397,15 @@ class TerrainLayerRenderer extends MaskRendererMixin(TileLayerRendererable(Layer
                             if (skinRequestDist === undefined) {
                                 skinRequestDist = this._getTerrainTileViewportDistance(terrainTileInfo);
                             }
-                            this._skinRequestQueue.push({ renderer, tileInfo, dist: skinRequestDist });
+                            // 队列项只保存 skinLayer/skinTile 原始引用（不预建 tileInfo）：
+                            // tileNode 的构造推迟到 _flushSkinRequests 准入之后，避免为
+                            // 被预算丢弃的候选付出构造开销。
+                            // The queue item keeps only the raw skinLayer/skinTile references
+                            // (no prebuilt tileInfo): the tileNode is built in _flushSkinRequests
+                            // only after admission, so dropped candidates cost nothing.
+                            this._skinRequestQueue.push({ renderer, skinLayer, skinTile, dist: skinRequestDist });
                         } else {
-                            renderer.loadTileQueue([tileInfo]);
+                            this._loadSkinRequest(renderer, skinLayer, skinTile);
                         }
                     }
                 }

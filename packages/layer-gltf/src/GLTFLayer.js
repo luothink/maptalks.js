@@ -99,8 +99,11 @@ export default class GLTFLayer extends MaskLayerMixin(AbstractGLTFLayer) {
             return [];
         }
         const dpr = map.getDevicePixelRatio();
+        // 与 VectorTileLayer 保持一致：FBORayPicking 在设备像素坐标系下工作，
+        // point 和 tolerance 都需要乘 DPR 才是屏幕上感知的 CSS 像素单位。
+        const toleranceInDevicePx = ((options).tolerance ?? 0) * dpr;
         const x = point.x * dpr, y = point.y * dpr;
-        const picked = this._pick(x, y, options);
+        const picked = this._pick(x, y, { ...options, tolerance: toleranceInDevicePx });
         if (picked && (picked.data || picked.length)) {
             if (options['includeInternals'] && !options['excludeMasks']) { //由事件抛出
                 results.push(picked.data);

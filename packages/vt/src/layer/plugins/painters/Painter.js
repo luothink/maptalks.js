@@ -826,6 +826,35 @@ class Painter {
         uniforms.minAltitude = altitude;
     }
 
+    /**
+     * 拾取专用的 mesh 过滤：只保留 geometry 关键 attribute（aPosition/elements）仍然在位的 mesh。
+     * 渲染 pass 与 pick 共用同一个 scene，但 pick 在帧外（点击事件）执行，此时 scene 里可能
+     * 残留正处于瓦片过渡/回收中的 mesh：其 geometry.data 的 typed array 已被 arrayPool 回收
+     * （置为 undefined），而 mesh.isValid() 仅检查 isDisposed() 挡不住这种状态，交给 regl
+     * batch 时就会抛 undefined[0]。
+     */
+    _getPickableMeshes() {
+        const meshes = this.scene && this.scene.getMeshes() || [];
+        const result = [];
+        for (let i = 0; i < meshes.length; i++) {
+            const mesh = meshes[i];
+            if (!mesh || !mesh.isValid || !mesh.isValid()) {
+                continue;
+            }
+            const geometry = mesh.geometry;
+            const data = geometry && geometry.data;
+            const position = data && (data.aPosition || data[geometry.desc && geometry.desc.positionAttribute || 'aPosition']);
+            let ok = !!position && (ArrayBuffer.isView(position) ? position.length > 0 : true);
+            if (ok && geometry.getDrawCount && !geometry.getDrawCount()) {
+                ok = false;
+            }
+            if (ok) {
+                result.push(mesh);
+            }
+        }
+        return result;
+    }
+
     getRenderFBO(context) {
         return context && context.renderTarget && context.renderTarget.fbo;
     }
@@ -885,11 +914,23 @@ class Painter {
         const map = this.getMap();
         const uniforms = this.getUniformValues(map);
         this._setLayerUniforms(uniforms);
+        // 拾取前过滤掉 geometry 数据不完整的 mesh（瓦片过渡/回收期可能出现 aPosition 已被
+        // arrayPool 回收但 mesh 尚未从 scene 移除的瞬态），否则 picking render 会在 regl batch
+        // 内抛 "Cannot read properties of undefined (reading '0')" 让整个 identify 失败。
+        const sceneMeshes = this._getPickableMeshes();
         for (let i = 0; i < this.picking.length; i++) {
             const picking = this.picking[i];
-            picking.render(this.scene.getMeshes(), uniforms, true);
+            let renderError = null;
+            try {
+                picking.render(sceneMeshes, uniforms, true);
+            } catch (e) {
+                // 单个 painter 的拾取 pass 失败不应让整个 identify 崩溃：
+                // 记录后跳过该 painter，继续尝试其它 painter。
+                renderError = e;
+                console.error('[VT pick] picking.render failed in painter', this.pluginIndex, this.sceneConfig && this.sceneConfig.type, e);
+            }
             let picked = {};
-            if (picking.getRenderedMeshes().length) {
+            if (!renderError && picking.getRenderedMeshes().length) {
                 // globe：用球面相机矩阵重建拾取点（与渲染 morph 的矩阵一致）
                 const isGlobe = GlobeUtil && GlobeUtil.isGlobeRendering(map);
                 picked = picking.pick(x, y, tolerance, uniforms, {

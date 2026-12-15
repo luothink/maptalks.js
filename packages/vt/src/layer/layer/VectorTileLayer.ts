@@ -1922,10 +1922,16 @@ class VectorTileLayer extends maptalks.TileLayer {
             return [];
         }
         const dpr = map.getDevicePixelRatio();
+        // FBORayPicking 在设备像素坐标系（canvas.width/height）下工作，
+        // 所以 point 已乘 DPR；tolerance 也必须乘 DPR，否则 DPR=2 时
+        // 用户以为 10px 容差实际只有 5px 设备像素，线要素几乎必 miss。
+        // 默认值 3 是 Painter.pick 未显式传 tolerance 时的兜底，
+        // 这里显式传 3*dpr 保证 Painter.pick 的默认参数不会生效。
+        const toleranceInDevicePx = (options.tolerance ?? 3) * dpr;
         let results = (renderer as any).pick(
             point.x * dpr,
             point.y * dpr,
-            options,
+            { ...options, tolerance: toleranceInDevicePx },
         );
         // if (
         //     (this.options as any)["features"] &&

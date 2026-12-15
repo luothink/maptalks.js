@@ -62,6 +62,16 @@ function countKeys(obj) {
     }
     return count;
 }
+// 是否存在任一自有键（早退）：替代 countKeys===0 的"全量计数再比较"——
+// 判断"有没有瓦片"只需命中第一个键即可返回，无需遍历整张表。
+// Whether any own key exists (early return): replaces countKeys===0 style "count all
+// then compare". Deciding "are there any tiles" only needs the first key, no full scan.
+function hasTiles(tiles) {
+    for (const id in tiles) {
+        if (Object.prototype.hasOwnProperty.call(tiles, id)) return true;
+    }
+    return false;
+}
 const CLEAR_COLOR = [0, 0, 0, 0];
 const TILE_POINT = new maptalks.Point(0, 0);
 const MINMAX = [];
@@ -545,16 +555,19 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
 
     //always redraw when map is interacting
     testIfNeedRedraw() {
-        const tilesInViewCount = countKeys(this.tilesInView);
-        const tilesLoadingCount = countKeys(this.tilesLoading);
+        // 惰性判定"瓦片集合是否未落定"：只有真正遇到 line/text/icon 插件时才计算一次，
+        // 之后的同类插件复用结果，避免对无动画插件的图层白白遍历 tilesInView/tilesLoading。
+        // Lazily decide whether the tile set is unsettled: computed once only when a
+        // line/text/icon plugin is actually encountered, then reused by later plugins of
+        // the same kind, avoiding needless scans for layers without animated plugins.
+        let unsettled;
         const plugins = this._getFramePlugins();
         for (let i = 0; i < plugins.length; i++) {
             if (plugins[i] && plugins[i].needToRedraw()) {
                 const pluginType = plugins[i] && plugins[i].config && plugins[i].config.type;
-                const suppressAnimatedPluginRedraw = (pluginType === 'line' || pluginType === 'text' || pluginType === 'icon') &&
-                    (tilesInViewCount === 0 || tilesLoadingCount > 0);
-                if (suppressAnimatedPluginRedraw) {
-                    continue;
+                if (pluginType === 'line' || pluginType === 'text' || pluginType === 'icon') {
+                    if (unsettled === undefined) unsettled = !hasTiles(this.tilesInView) || hasTiles(this.tilesLoading);
+                    if (unsettled) continue;
                 }
                 return true;
             }
@@ -1077,12 +1090,20 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
             installLazyProperties(data.features, data.propsStore);
         }
         this.setToRedraw();
-        if (this._parseBudget <= 0) {
-            // 本帧解析配额已用完：先把数据挂入待解析队列，由 _drainParseQueue 在后续帧
-            // 按每帧配额解析，把主线程 CPU 峰值摊平到多帧（多 Worker 并行解码时回传集中，
+        if (this._parseBudget <= 0 || this._parsingTile) {
+            // 本帧解析配额已用完，或已有解析分片在途（_parsingTile 被占用）时：
+            // 先把数据挂入待解析队列，由 _drainParseQueue 在后续帧按每帧配额解析，
+            // 把主线程 CPU 峰值摊平到多帧（多 Worker 并行解码时回传集中，
             // 若每帧都立即解析会撑爆单帧主线程负载导致 FPS 下降）。
             // 排队期间 _requestingMVT[url] 保留占用，同 url 的后续 tile（repeatWorld 等）
             // 仍会合并到同一批解析。
+            // Enqueue when the per-frame parse budget is exhausted OR a parse slice is
+            // already in flight (_parsingTile taken): the data waits in the queue and
+            // _drainParseQueue parses it on later frames under the same per-frame budget,
+            // spreading the main-thread CPU spike across frames (otherwise a burst of
+            // parallel worker decodes would overload a single frame and drop FPS).
+            // While queued, _requestingMVT[url] stays reserved so later same-url tiles
+            // (repeatWorld etc.) merge into the same batch.
             this._enqueuePendingParse(url, err, data);
             return;
         }
@@ -1099,6 +1120,22 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
      */
     _enqueuePendingParse(url, err, data) {
         const queue = this._pendingParseQueue;
+        // 先做同 url 去重替换，再判队列上限：命中已有条目时是"原位覆盖"，
+        // 不新增条目、不该触发超限淘汰；若放到上限判断之后，
+        // 队列已满时会先丢弃一块无关瓦片，白白牺牲一帧背景兜底。
+        // Deduplicate-and-replace for the same url BEFORE the capacity check: a hit is an
+        // in-place overwrite that adds no entry and must not trigger eviction. Doing the
+        // capacity check first would, when the queue is full, drop an unrelated tile for
+        // nothing and lose a frame's worth of fallback.
+        if (this._pendingParseSet.has(url)) {
+            for (let i = queue.length - 1; i >= 0; i--) {
+                if (queue[i].url === url) {
+                    queue[i].err = err;
+                    queue[i].data = data;
+                    return;
+                }
+            }
+        }
         if (queue.length >= MAX_PENDING_PARSE) {
             // 队列有界，超限丢弃最旧（该瓦片保持"简化显示"背景兜底）
             const dropped = queue.shift();
@@ -1113,18 +1150,8 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
                 delete this._pointMergePriority[dropped.url];
             }
         }
-        if (this._pendingParseSet.has(url)) {
-            // 同 url 已排队，用新数据替换旧数据
-            for (let i = queue.length - 1; i >= 0; i--) {
-                if (queue[i].url === url) {
-                    queue[i] = { url, err, data };
-                    break;
-                }
-            }
-        } else {
-            this._pendingParseSet.add(url);
-            queue.push({ url, err, data });
-        }
+        this._pendingParseSet.add(url);
+        queue.push({ url, err, data });
     }
 
     _getParseTimeBudget() {
@@ -1187,7 +1214,14 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
         // 交互期解析预算只有 3ms/帧，若无此通道，当前视口瓦片的图标要排在整条
         // 队列尾部逐帧消化（秒级延迟）；突破数有硬上限（≤2 片/帧），不会失控。
         let priorityBoostCount = 0;
-        while (queue.length && this._parseBudget > 0 &&
+        // 每轮先检查 _parsingTile：_parseMVTData 可能在本轮开启一个新的跨帧解析分片
+        // （_parsingTile 被占用），此时必须立即停止继续出队——否则下一轮会在分片未完成时
+        // 覆盖 _parsingTile，导致上一 entry 剩余的 slot/tile 永久丢失（瓦片不上屏）。
+        // Check _parsingTile each iteration: _parseMVTData may start a new cross-frame slice
+        // this round (taking _parsingTile), so the loop must stop dequeuing immediately;
+        // otherwise the next iteration overwrites _parsingTile mid-slice and the previous
+        // entry's remaining slots/tiles are lost forever (tiles never show up).
+        while (!this._parsingTile && queue.length && this._parseBudget > 0 &&
             ((performance.now() - timeStart) < timeBudget ||
                 (priorityBoostCount < 2 && this._pointMergePriority && this._pointMergePriority[queue[0].url]))) {
             const { url, err, data } = queue.shift();
@@ -1515,19 +1549,21 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
         // 新瓦片数据就绪，非交互渲染时会通过 _collisionTimestamp 机制触发碰撞更新，无需额外标记
         const layer = this.layer;
         const useDefault = layer.isDefaultRender();
-        const { tiles } = this._requestingMVT[url];
-        delete this._requestingMVT[url];
         if (this._parsingTile) {
-            // 已有解析分片在进行中（_requestingMVT[url] 刚被删除）：恢复 _requestingMVT 引用
-            // 并把新数据挂入有界等待队列，待当前 entry 分片完成后由 _drainParseQueue 出队
-            // 重新解析并 onTileLoad 覆盖瓦片内容；若直接解析会覆盖 _parsingTile，导致旧
-            // entry 剩余 slot/tile 永久丢失（瓦片不上屏）。
-            // 原实现只对「同 url」做此保护；解析下沉后分片可跨帧（slot 阶段也可能持续数帧），
-            // 不同 url 直接覆盖 _parsingTile 的窗口被显著放大，故统一对所有 url 保护。
-            this._requestingMVT[url] = { keys: {}, tiles };
+            // 已有解析分片在途时必须保留 _requestingMVT[url] 与其 tiles（含 repeat-world
+            // 的多个瓦片 id），仅把新数据挂入有界等待队列，待当前分片完成后由
+            // _drainParseQueue 出队重新解析。若无保护直接覆盖 _parsingTile，旧 entry
+            // 剩余的 slot/tile 会永久丢失（瓦片不上屏）。
+            // When a parse slice is in flight, keep _requestingMVT[url] and its tiles
+            // (including the repeat-world tile ids) — only enqueue the new data into the
+            // bounded wait queue; _drainParseQueue re-parses it after the current slice
+            // finishes. Overwriting _parsingTile without this guard would lose the previous
+            // entry's remaining slots/tiles forever (tiles never show up).
             this._enqueuePendingParse(url, err, data);
             return;
         }
+        const { tiles } = this._requestingMVT[url];
+        delete this._requestingMVT[url];
         if (err) {
             // tile.state = 'errored'：此前非 404/204 的错误
             // （5xx、断网、超时等）被 return 静默吞掉——瓦片永久停留在
@@ -2600,11 +2636,14 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
             groundContext.offsetUnits = groundOffset
             this._groundPainter.paint(groundContext);
         }
-        // 视口内瓦片数 / 加载中瓦片数，用于后续判定动画型 plugin 的 redraw 是否可以被抑制。
-        // Track the counts of tiles currently in view vs still loading — used later to decide if we can suppress
-        // line/text/icon plugin redraws while the tile set hasn't fully settled.
-        const tilesInViewCount = countKeys(this.tilesInView);
-        const tilesLoadingCount = countKeys(this.tilesLoading);
+        // 瓦片集合是否"未落定"（视口无瓦片或仍有在途瓦片），用于后续判定动画型
+        // plugin 的 redraw 是否可以被抑制。惰性求值：仅遇到 line/text/icon 插件时算一次，
+        // 之后复用（改用 hasTiles 早退，替代原先对 tilesInView/tilesLoading 的全量计数）。
+        // Whether the tile set is "unsettled" (no tiles in view, or some still loading),
+        // used later to decide if animated line/text/icon plugin redraws can be suppressed.
+        // Evaluated lazily — computed once when such a plugin is encountered, then reused
+        // (uses the early-returning hasTiles instead of fully counting tilesInView/tilesLoading).
+        let unsettled;
         // 同一图层的所有 painter 共享同一组 stencil tiles（this._stencilTiles），
         // 且 tileInfo.stencilRef 由最后一次 _drawTileStencil 写入、mesh 的 stencilRef 为懒读取，
         // 因此 stencil 方案（isUniqueStencilRefPerTile 相同）一致的 painter 可以复用同一次 stencil 渲染，
@@ -2649,8 +2688,14 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
                 // Suppress extra redraws from animated line/text/icon plugins while the tile set is unsettled:
                 //   - no tiles in view yet, or tiles are still loading → keep the frame budget free
                 //     for tile rasterization and layer recovery instead of racing animation frames with I/O.
-                const suppressAnimatedPluginRedraw = (pluginType === 'line' || pluginType === 'text' || pluginType === 'icon') &&
-                    (tilesInViewCount === 0 || tilesLoadingCount > 0);
+                const animated = pluginType === 'line' || pluginType === 'text' || pluginType === 'icon';
+                // unsettled 惰性计算一次并缓存：只有动画型 plugin 才需要该判定，
+                // 多个动画插件之间复用同一结果，避免逐插件重复扫描瓦片表。
+                // unsettled is computed once and cached: only animated plugins need it, and
+                // multiple animated plugins share the same result, avoiding a per-plugin
+                // scan of the tile tables.
+                if (animated && unsettled === undefined) unsettled = !hasTiles(this.tilesInView) || hasTiles(this.tilesLoading);
+                const suppressAnimatedPluginRedraw = animated && unsettled;
                 // 交互过程中地图已经在持续出帧，这里不再让 text/icon 额外触发 redraw，
                 // 图层还没站稳时，也先不让 line/text/icon 继续抢帧，
                 // 把帧预算留给瓦片成形和空层恢复。

@@ -1333,7 +1333,10 @@ export default class Geo3DTilesLayer extends MaskLayerMixin(maptalks.Layer) {
             return [];
         }
         const dpr = map.getDevicePixelRatio();
-        const picked = renderer.pick(point.x * dpr, point.y * dpr, options);
+        // 与 VectorTileLayer 保持一致：FBORayPicking 在设备像素坐标系下工作，
+        // point 和 tolerance 都需要乘 DPR 才是屏幕上感知的 CSS 像素单位。
+        const toleranceInDevicePx = ((options as any).tolerance ?? 0) * dpr;
+        const picked = renderer.pick(point.x * dpr, point.y * dpr, { ...options, tolerance: toleranceInDevicePx });
         pushIn(results, picked);
         if (options && options.filter && !options['excludeMasks']) {
             return results.filter(g => options.filter(g));

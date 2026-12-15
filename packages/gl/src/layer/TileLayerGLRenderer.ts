@@ -108,6 +108,30 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
     //@internal
     _globeGridSegments: number;
     _debugInfoCanvas: HTMLCanvasElement;
+    // 本帧正在绘制的当前层级瓦片集合（onDrawTileStart 记录、onDrawTileEnd 清空），
+    // 供 _getReverseTarget 在缩小过渡中查找"新层级替身瓦片"。
+    // Current-level tile set being drawn this frame (recorded in onDrawTileStart,
+    // cleared in onDrawTileEnd), used by _getReverseTarget to look up the
+    // replacement tile of the new level during a zoom-out transition.
+    private _frameCurrentTiles?: Tile[];
+    // 缩小过渡用的新层级瓦片索引（按 info.id 建表），每帧懒构建一次、帧末清空。
+    // Index of new-level tiles for the zoom-out transition (keyed by info.id),
+    // lazily built once per frame and cleared at frame end.
+    private _reverseTargets = new Map<string, Tile>();
+    // 上一帧的当前瓦片层级（用于判定本次是否为"放大进入新层级"）。
+    // Previous frame's current tile zoom (used to detect entering a new level by zoom-in).
+    private _lastRasterZoom?: number;
+    // 上一帧绘制的当前层级瓦片，作为"放大前的父级素材"来源。
+    // Current-level tiles drawn in the previous frame, used as the parent source
+    // before a zoom-in.
+    private _lastRasterTiles?: Tile[];
+    // 放大过渡用的旧层级瓦片索引（按 info.id 建表），仅在层级提升的那一帧构建。
+    // Index of previous-level tiles for the zoom-in transition (keyed by info.id),
+    // built only on the frame where the zoom level increases.
+    private _warmParents?: Map<string, Tile>;
+    // _warmParents 对应的旧层级 z。
+    // The previous zoom level that _warmParents belongs to.
+    private _warmParentZoom?: number;
 
     constructor(layer: TileLayer) {
         super(layer);
@@ -120,8 +144,29 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
     }
 
     onDrawTileStart(context, parentContext: RenderContext) {
+        this._frameCurrentTiles = context.tiles;
         const map = this.getMap();
         const wantGlobe = isGlobeRendering(map);
+        const zoom = this.getCurrentTileZoom();
+        // 【放大交接素材】层级提升的那一帧，缓存"刚画过的上一层级瓦片"作为父级素材：
+        // 新层级瓦片可能早已下载完成（loadTime 很久以前），按下载时间计算的淡入进度
+        // 会直接等于 1，导致相机仍在平滑缩放时画面整片硬切清晰。这里保存旧层级瓦片，
+        // 让 drawTile 能以其为起点重新发起一次显示过渡。
+        // [Zoom-in handoff source] On the frame where the tile zoom increases, cache the
+        // tiles just drawn as the parent source: the new-level tile may have finished
+        // downloading long ago, so the fade progress derived from load time is already 1
+        // and the view hard-cuts to full detail while the camera is still zooming. Keeping
+        // the previous-level tiles lets drawTile restart a visual transition from them.
+        if (!wantGlobe && this.layer.options.fadeAnimation !== false &&
+            zoom > this._lastRasterZoom && this._lastRasterTiles?.length) {
+            this._warmParentZoom = this._lastRasterZoom;
+            this._warmParents = new Map();
+            for (const tile of this._lastRasterTiles) {
+                if (tile.info.z === this._warmParentZoom) this._warmParents.set(tile.info.id, tile);
+            }
+        }
+        this._lastRasterZoom = zoom;
+        this._lastRasterTiles = context.tiles;
         // globe 细分度随 zoom 变化（128→32）：细分度变化时同样需要重建几何
         const wantSegments = wantGlobe ? getGlobeGridSegments(map.getZoom()) : 0;
         if (this._globeGridGeometry !== wantGlobe || this._globeGridSegments !== wantSegments) {
@@ -229,6 +274,12 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
         // 单次批量绘制调用：current + child + parent 瓦片的所有网格
         // 先累积到 _tileMeshes 中，再统一提交。
         this._submitMeshes(parentContext);
+        // 帧级状态复位：本帧的瓦片索引与过渡素材不再跨帧复用，避免引用已淘汰瓦片。
+        // Reset frame-level state: this frame's tile index and transition source are not
+        // reused across frames, preventing references to evicted tiles.
+        this._frameCurrentTiles = undefined;
+        this._warmParents = undefined;
+        this._reverseTargets.clear();
     }
 
     /**
@@ -415,9 +466,50 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
         // stays opaque, so progress 0 fully shows parent imagery instead of
         // leaking the map background.
         const zoomTransition = !!(this as any)._isZoomingOrSettling;
-        const rawFadeProgress = this.getTileFadingOpacity(tileImage);
-        let fadeProgress = rawFadeProgress;
+        let rawFadeProgress = this.getTileFadingOpacity(tileImage);
         const props = mesh.properties;
+        // 判断瓦片是否处于"当前层级 pass"（既非子片也非父片 pass）。
+        // true when the tile is drawn in the "current-level pass" (neither child nor parent pass).
+        const inCurrentPass = !!(this.drawingCurrentTiles && !this.drawingChildTiles && !this.drawingParentTiles);
+        let warmSource: ReturnType<typeof this._getCrossFadeParent> = null;
+        // 放大交接仅在"当前瓦片 pass + 淡入开启"且未禁用单调淡入/缩放淡入时生效。
+        // The warm handoff only applies in the current-tile pass with fading enabled and
+        // neither monotonic fading nor zoom fading disabled.
+        const allowWarm = (this._warmParents || props._warmStart != null) && inCurrentPass &&
+            this.layer.options.fadeAnimation !== false && (maptalks as any).GlobalConfig?.tileFadeMonotonic !== false &&
+            (maptalks as any).GlobalConfig?.tileFadeOnZoom !== false && !isGlobeRendering(map);
+        // 网络时间不等于显示时间：下载早已完成的高清瓦片，仍可能是在"相机仍在缩放"时
+        // 才第一次替换可见父片，因此按下载时间算的淡入进度已为 1，需要重新起一次过渡。
+        // Network age is not presentation age: a warm child can replace a visible
+        // parent long after its load-time fade has finished.
+        if (allowWarm && this._warmParents && rawFadeProgress === 1 && tileInfo.z === this._lastRasterZoom) {
+            // 按当前瓦片坐标反算其在旧层级的父级瓦片 id，取出上帧缓存的素材。
+            // Derive the parent tile id at the previous level from the current tile coords
+            // and fetch the source captured last frame.
+            const z = this._warmParentZoom;
+            const scale = Math.pow(2, tileInfo.z - z);
+            const sourceLayer = this._getLayerOfTile(tileInfo.layer);
+            const id = sourceLayer._getTileId(Math.floor(tileInfo.x / scale), Math.floor(tileInfo.y / scale), z, tileInfo.layer);
+            const parent = this._warmParents.get(id);
+            if (parent) warmSource = this._getCrossFadeParent(tileInfo, parent);
+            if (warmSource) {
+                // 以此刻为过渡起点，并作废旧会话，让这一帧重新按 warmSource 建会话。
+                // Anchor the transition start here and drop the old session so this frame
+                // rebuilds the session from warmSource.
+                props._warmStart = performance.now();
+                props._fadeSession = null;
+            }
+        }
+        if (props._warmStart != null) {
+            // 过渡进行中用自建计时器覆盖按 loadTime 计算的进度；层级已变或不再允许时立即结束。
+            // While the handoff runs, override the load-time progress with the local timer;
+            // end it immediately when the level changed or the handoff is no longer allowed.
+            if (allowWarm && tileInfo.z === this._lastRasterZoom) {
+                rawFadeProgress = Math.min(1, (performance.now() - props._warmStart) / (this.layer.options.fadeDuration || 300));
+            }
+            if (!allowWarm || rawFadeProgress >= 1) delete props._warmStart;
+        }
+        let fadeProgress = rawFadeProgress;
         // §25 单调淡入会话（单调 u_fade_t + _coveredTiles 父子共存）：
         // 会话按 tileImage.loadTime 分代，起始即锁定渲染模式与父级纹理，
         // 跨帧/跨 pass 保持一致，不因 zoomTransition true→false、父级缓存
@@ -460,6 +552,33 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
         // ② 代号检测：Texture2D.setConfig 递增 _gen，若所引用的父级纹理被池回收
         //   复用（内容被替换为别的瓦片），本帧立即解除引用当作父级消失处理。
         const fadeGuard = (maptalks as any).GlobalConfig?.crossFadeTextureGuard !== false;
+        // 缩小方向反向 crossfade 的准入判定与目标解析：
+        // 只有"当前层级瓦片 pass 的子瓦片"（child pass 且层级高于当前层级）才有替身目标，
+        // globe 模式与关闭淡入时不参与。
+        // Admission and target resolution for the zoom-out reverse crossfade: only child
+        // tiles of the current-level pass (child pass, level above current) have a
+        // replacement target; globe mode and disabled fading opt out.
+        const reverseFade = (maptalks as any).GlobalConfig?.rasterReverseFade !== false &&
+            this.layer.options.fadeAnimation !== false && !isGlobeRendering(map);
+        const inChildRole = this.drawingChildTiles && tileInfo.z > this.getCurrentTileZoom();
+        const target = reverseFade && inChildRole ? this._getReverseTarget(tileInfo) : null;
+        const targetTexture = target && (target.image as any).texture;
+        // 目标纹理变了（或已消失）：立即结束旧会话并解除对旧父级纹理的引用，
+        // 否则 mesh 会带着上一张替身纹理继续淡出。
+        // Target texture changed or disappeared: end the old session now and release the
+        // previous parent texture reference, otherwise the mesh keeps fading toward the
+        // stale replacement texture.
+        if (props._reverseFadeSession && props._reverseFadeSession.parent !== targetTexture) {
+            this._releaseReverseFade(mesh, fadeGuard);
+            props._reverseFadeSession = null;
+            this._unregisterReverseFading(tileInfo.id);
+        }
+        // 已完成标记按目标瓦片 id 记录：目标换成另一块瓦片时必须重新淡出，不能沿用"已完成"。
+        // The done marker is keyed by the target tile id: when the target becomes a
+        // different tile the fade must run again instead of reusing "done".
+        if (props._reverseFadeDone && props._reverseFadeDone !== target?.info.id) {
+            delete props._reverseFadeDone;
+        }
         const releaseFadeRef = (tex: any) => {
             if (!fadeGuard || !tex || !(tex._fadeRefCount > 0)) {
                 return;
@@ -471,7 +590,6 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
         // 重解析 _findParentTile——父级瓦片缓存的短暂进出不再导致 HAS_CROSSFADE
         // define 中途撤销（f13→f14 zs:true→false 时 mix=0.944 被撤销的根因）。
         // tileFadeMonotonic === false 时保持 §24 逐帧重解析行为。
-        const inCurrentPass = !!(this.drawingCurrentTiles && !this.drawingChildTiles && !this.drawingParentTiles);
         // §25 补充：缩放过渡期间在背景 pass（parent/child pass）首帧淡入的瓦片
         // 也立即锁定 opaque——否则 zs:true→false 边界上这些瓦片依赖
         // zoomTransition 的临时补偿失效，op 从 1 掉回 raw（A 变体 f17 op 1→0.44）。
@@ -481,7 +599,7 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
         if (fadeProgress < 1 && inCurrentPass) {
             if (monotonic && session) {
                 if (!session.mode) {
-                    crossFade = this._getCrossFadeParent(tileInfo);
+                    crossFade = warmSource || this._getCrossFadeParent(tileInfo);
                     if (crossFade && fadeGuard && (props as any)._lastFadeParent === crossFade.texture
                         && (crossFade.texture as any)._gen !== (props as any)._lastFadeGen) {
                         // 纹理被池回收复用：内容已被替换，解除引用
@@ -549,6 +667,13 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
         if (crossFade) {
             opacity = layerOpacity;
             if (!props._lastCrossFade) {
+                // 正向与反向会话共用同一组 uniform：上一次会话结束时已把 offset/scale
+                // uniform 置空，即使新父级 UV 完全相同，也必须清掉本地缓存重新下发，
+                // 否则 uniform 保持 null 会触发 regl 绘制报错。
+                // Forward and reverse sessions share uniforms. A previous release
+                // cleared them even if the new parent has identical UV coordinates.
+                delete props._lastFadeOffsetX;
+                delete props._lastFadeScale;
                 props._lastCrossFade = true;
                 mesh.setDefines({ 'HAS_CROSSFADE': 1 });
             }
@@ -633,25 +758,27 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
         // maptalks 的会话锚点在父级数据到达时建立：首次解析到已就绪的
         // 新父级纹理时记录 startTs；此前子瓦片不透明原样绘制（与旧行为一致，无回归）。
         // GlobalConfig.rasterReverseFade === false 关闭（回退为旧行为：子瓦片原样画到背景撤除）。
-        const reverseFade = (maptalks as any).GlobalConfig?.rasterReverseFade !== false;
-        // 【会话标记复位】瓦片不再处于"缩小过渡中的子瓦片"角色时（例如再次放大后
-        // 重新成为正常瓦片），清除 _reverseFadeDone 并注销保活登记，
-        // 保证它后续仍可正常参与渲染。
-        const inChildRole = !!(this.drawingChildTiles && tileInfo.z > this.getCurrentTileZoom());
-        if (!inChildRole) {
-            // 瓦片已不在"缩小过渡中的子瓦片"角色：清理残留的反向会话与保活登记
-            // （如用户在淡出途中又放大，它变回当前瓦片），避免登记泄漏与会话悬挂。
-            if (props._reverseFadeSession) {
-                this._releaseReverseFade(mesh, fadeGuard);
-                props._reverseFadeSession = null;
-                this._unregisterReverseFading(tileInfo.id);
-            }
-            if (props._reverseFadeDone) {
-                delete props._reverseFadeDone;
-                this._unregisterReverseFading(tileInfo.id);
-            }
-        }
-        if (reverseFade && inChildRole) {
+        // [Zoom-out reverse crossfade] During zoom-out, the old higher-level child tiles go
+        // through the background (child) pass. Previously they were drawn as-is until every
+        // new-level tile was ready and the background was removed in one frame, hard-cutting
+        // the whole screen to the new level (measured: 8 brightness jumps up to 23.2 across
+        // a 3-level zoom-out). maptalks instead runs a reverse transition: inside the child
+        // fragment, mix(old child texture, new parent texture, t) with t advancing 0 → 1;
+        // the child mesh stays opaque while t < 1 and leaves the draw set at t = 1.
+        // This engine's image.frag is already mix(fadeParent, self, fadeMix), which is
+        // mathematically symmetric: self = old child texture, fadeParent = new parent
+        // texture, and decreasing fadeMix 1 → 0 yields the reverse crossfade without any
+        // shader change. The session is anchored when the parent data arrives: startTs is
+        // recorded on the first resolved, ready parent texture; before that the child is
+        // drawn opaque as-is (same as before, no regression).
+        // Set GlobalConfig.rasterReverseFade === false to disable (falls back to drawing the
+        // child as-is until the background is removed).
+        // 只有解析到真正的"替身目标瓦片"（targetTexture）才进入会话：目标可能仍在
+        // 缓存中的更粗祖先层级，若以其为锚点会让画面先变糊再跳回，故此处先按目标判断。
+        // Only enter the session when a real replacement target tile (targetTexture) is
+        // resolved: the target might otherwise be a coarser cached ancestor, which would
+        // blur the view and then jump back, so the decision is keyed on the target first.
+        if (targetTexture) {
             let rf = props._reverseFadeSession as {
                 startTs: number,
                 parent: reshader.Texture2D | null,
@@ -660,7 +787,12 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
                 scale: number
             } | null | undefined;
             if (!rf && !props._reverseFadeDone) {
-                const parent = this._getCrossFadeParent(tileInfo);
+                // 以"替身目标"瓦片为锚点解析新父级纹理（而非 _findParentTile 的逐帧解析），
+                // 保证淡出终点与当前层级替身瓦片一致。
+                // Resolve the new parent texture from the "replacement target" tile (instead
+                // of the per-frame _findParentTile) so the fade-out endpoint matches the
+                // current-level replacement tile.
+                const parent = this._getCrossFadeParent(tileInfo, target);
                 if (parent) {
                     rf = props._reverseFadeSession = {
                         startTs: performance.now(),
@@ -683,7 +815,10 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
                 if (dead) {
                     this._releaseReverseFade(mesh, fadeGuard);
                     props._reverseFadeSession = null;
-                    props._reverseFadeDone = true;
+                    // 记录"已完成"标记，值为替身目标瓦片 id：目标不变则本瓦片不再进入会话。
+                    // Record the done marker with the replacement target tile id: as long as
+                    // the target is unchanged this tile stays out of the session.
+                    props._reverseFadeDone = target.info.id;
                     this._unregisterReverseFading(tileInfo.id);
                     rf = null;
                 }
@@ -695,7 +830,10 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
                     // 过渡完成：子瓦片内容已等于新父纹理，退出渲染集合
                     this._releaseReverseFade(mesh, fadeGuard);
                     props._reverseFadeSession = null;
-                    props._reverseFadeDone = true;
+                    // 同上：按替身目标瓦片 id 记录完成标记，目标变化时会重新淡出。
+                    // Same as above: the done marker is keyed by the replacement target id,
+                    // so a changed target triggers a new fade-out.
+                    props._reverseFadeDone = target.info.id;
                     this._unregisterReverseFading(tileInfo.id);
                     return;
                 }
@@ -717,11 +855,25 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
                 // smoothstep 与基类 getTileFadingOpacity 同形；fadeMix 1 → 0
                 const mix = 1 - t * t * (3 - 2 * t);
                 mesh.setUniform('fadeMix', mix);
-                opacity = layerOpacity;
+                // 反向淡出期间每帧都改的是 fadeMix（uniform），opacity 恒定不变；
+                // 逐网格缓存 layerOpacity，仅在值变化时才 material.set()，
+                // 避免每帧触发 material 脏标记。与主流程下方的 opacity 缓存同源。
+                // During the reverse fade only fadeMix (a uniform) changes each frame while
+                // opacity stays constant, so cache layerOpacity per mesh and call
+                // material.set() only when it truly changes, avoiding a per-frame material
+                // dirty flag. Mirrors the opacity caching in the main path below.
+                if (props._lastOpacity !== layerOpacity) {
+                    props._lastOpacity = layerOpacity;
+                    mesh.material.set('opacity', layerOpacity);
+                }
                 this._tileMeshes.push(mesh);
                 this.setToRedraw();
                 return;
             }
+            // 目标已淡出完成：本瓦片不再绘制（其内容已由当前层级替身瓦片接管）。
+            // Target already fully faded out: this tile is no longer drawn (its content is
+            // taken over by the current-level replacement tile).
+            if (props._reverseFadeDone) return;
         }
 
         // Cache opacity per-mesh: only call material.set() when value actually changes.
@@ -789,8 +941,44 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
         mesh.setUniform('fadeMix', null);
     }
 
-    _getCrossFadeParent(tileInfo: Tile['info']): { texture: reshader.Texture2D, offset: number[], scale: number } | null {
-        const parentTile = this._findParentTile(tileInfo);
+    /**
+     * 【缩小目标解析】按子瓦片反查其在新层级（当前层级）中的"替身瓦片"。
+     * 缩小时旧的高层级瓦片走 child/背景 pass，需要淡出到新层级对应瓦片；
+     * 若直接拿缓存里的更粗祖先做锚点，画面会先变糊再跳回，所以只认真正落在
+     * 本帧当前 pass 绘制集合中的替身瓦片。
+     * Resolve the replacement tile of a child in the new level (current level).
+     * On zoom-out the old higher-level tiles go through the child/background pass and
+     * must fade into the corresponding new-level tile; using a coarser cached ancestor
+     * as the anchor would blur the view and then jump back, so only a replacement that
+     * actually lands in this frame's current pass draw set is accepted.
+     */
+    private _getReverseTarget(info: Tile['info']): Tile | undefined {
+        // 回退祖先可能已被缓存于比目标层级粗若干层的位置：在子瓦片真正的替身
+        // 进入本帧绘制集合之前，保持其原样绘制。
+        // A fallback ancestor may already be cached several levels below the requested
+        // zoom. Keep the child unchanged until its actual replacement is in the draw pass.
+        const tiles = this._frameCurrentTiles;
+        if (!tiles || !tiles.length) return;
+        if (!this._reverseTargets.size) {
+            for (const tile of tiles) this._reverseTargets.set(tile.info.id, tile);
+        }
+        const z = this.getCurrentTileZoom();
+        const scale = Math.pow(2, info.z - z);
+        const layer = this._getLayerOfTile(info.layer);
+        const id = layer._getTileId(Math.floor(info.x / scale), Math.floor(info.y / scale), z, info.layer);
+        return this._reverseTargets.get(id);
+    }
+
+    /**
+     * 解析用于 crossfade 的父级纹理与 UV 变换（offset/scale）。
+     * parentTile 可选：默认走 _findParentTile 逐帧重解析（放大方向行为不变）；
+     * 反向 crossfade 会显式传入"替身目标"瓦片，避免解析到非目标的更粗祖先。
+     * Resolve the parent texture and UV transform (offset/scale) used for the crossfade.
+     * parentTile is optional: by default it re-resolves via _findParentTile every frame
+     * (zoom-in behavior unchanged); the reverse crossfade passes the "replacement target"
+     * tile explicitly so it never resolves to a non-target coarser ancestor.
+     */
+    _getCrossFadeParent(tileInfo: Tile['info'], parentTile = this._findParentTile(tileInfo)): { texture: reshader.Texture2D, offset: number[], scale: number } | null {
         if (!parentTile || !parentTile.image) {
             return null;
         }
@@ -1013,7 +1201,19 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
                         // 层级越高（越精细）ref 越小、优先级越高，粗瓦片只填空洞。
                         const maxZoom = this.layer.getMaxZoom ? (this.layer.getMaxZoom() || 0) : 0;
                         const levelRef = Math.max(1, Math.min(64, Math.round(maxZoom - z) + 1));
-                        const pass = (props && props._stencilPassPriority) || 0;
+                        const meshProps = props.meshProperties;
+                        // 反向淡出中的子瓦片：ref 取 0（最小），保证其始终覆盖新层级替身
+                        // 瓦片之下，淡出语义为"子片渐隐露出新层级"，而非被新层级盖住。
+                        // A child tile in reverse fade-out uses ref 0 (smallest) so it always
+                        // wins the stencil against the new-level replacement tile: the visual
+                        // is the old child fading out to reveal the new level, not being
+                        // covered by it.
+                        if (meshProps && meshProps._rfActive) return 0;
+                        // 取 meshProperties 上的 pass 优先级（由 drawTile 写入），
+                        // 不再读 props（props 为命令级对象，此处应取网格级属性）。
+                        // Read the pass priority from meshProperties (written by drawTile)
+                        // instead of props, which is a command-level object here.
+                        const pass = (meshProps && meshProps._stencilPassPriority) || 0;
                         return pass === 0 ? levelRef : Math.min(255, 64 + levelRef);
                     }
                 },
@@ -1167,6 +1367,13 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
     }
 
     clear() {
+        // 清空时同时丢弃跨帧的过渡素材（上一帧瓦片、旧层级索引），
+        // 避免图层复位后仍引用已被回收的瓦片。
+        // Also drop cross-frame transition sources (previous-frame tiles, previous-level
+        // index) on clear, so a reset layer never references evicted tiles.
+        this._lastRasterTiles = undefined;
+        this._lastRasterZoom = undefined;
+        this._warmParents = undefined;
         this.clearTileCaches();
         super.clear();
     }

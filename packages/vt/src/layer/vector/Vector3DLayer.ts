@@ -184,7 +184,10 @@ class Vector3DLayer extends maptalks.OverlayLayer {
             return [];
         }
         const dpr = this.getMap().getDevicePixelRatio();
-        const results = renderer.pick(point.x * dpr, point.y * dpr, options);
+        // 与 VectorTileLayer 保持一致：FBORayPicking 在设备像素坐标系下工作，
+        // point 和 tolerance 都需要乘 DPR 才是屏幕上感知的 CSS 像素单位。
+        const toleranceInDevicePx = (options.tolerance ?? 0) * dpr;
+        const results = renderer.pick(point.x * dpr, point.y * dpr, { ...options, tolerance: toleranceInDevicePx });
         if (options && options.filter) {
             return results.filter(g => options.filter(g));
         } else {
