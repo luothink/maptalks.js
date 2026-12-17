@@ -590,10 +590,10 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
         // 重解析 _findParentTile——父级瓦片缓存的短暂进出不再导致 HAS_CROSSFADE
         // define 中途撤销（f13→f14 zs:true→false 时 mix=0.944 被撤销的根因）。
         // tileFadeMonotonic === false 时保持 §24 逐帧重解析行为。
-        // §25 补充：缩放过渡期间在背景 pass（parent/child pass）首帧淡入的瓦片
-        // 也立即锁定 opaque——否则 zs:true→false 边界上这些瓦片依赖
-        // zoomTransition 的临时补偿失效，op 从 1 掉回 raw（A 变体 f17 op 1→0.44）。
-        if (monotonic && session && fading && !session.mode && zoomTransition && !inCurrentPass) {
+        // §25 补充：在背景 pass（parent/child pass）首帧淡入的瓦片一律立即锁定 opaque——
+        // 无论是缩放中还是缩放刚结束/平移期（zoomTransition 为 false），背景垫底瓦片（如刚到达的
+        // z-1 underlay）都不允许以 opacity=0 写入 stencil/depth，否则会挡死下层更粗祖先并挖出大片白块。
+        if (monotonic && session && fading && !session.mode && !inCurrentPass) {
             session.mode = 'opaque';
         }
         if (fadeProgress < 1 && inCurrentPass) {
@@ -651,8 +651,8 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
         // opReversal/opJump 的根因）。会话尚未锁定（背景 pass 前置帧）时沿用
         // zoomTransition 判断，与 §24 行为一致。
         const opaqueCompensate = monotonic && session
-            ? (session.mode === 'opaque' || (!session.mode && zoomTransition))
-            : !!zoomTransition;
+            ? (session.mode === 'opaque' || (!session.mode && (zoomTransition || !inCurrentPass)))
+            : (!!zoomTransition || !inCurrentPass);
         if (opaqueCompensate && rawFadeProgress < 1 && !crossFade) {
             fadeProgress = 1;
             opacity = rawFadeProgress > 0 ? opacity / rawFadeProgress : layerOpacity;
@@ -1083,6 +1083,12 @@ class TileLayerGLRenderer2 extends TexturePoolable(CanvasCompatible(TileLayerRen
 
     deleteTile(tile: Tile) {
         if (!tile || !tile.image) {
+            return super.deleteTile(tile);
+        }
+        const tileId = tile.info && tile.info.id;
+        // 与基类 TileLayerRendererable.deleteTile 保护保持一致：当前仍在屏显示的瓦片
+        // 若被 LRU 驱逐（tilesInView 仍持有且 current=true），不得提前回收其 GL 纹理与 mesh。
+        if (tileId != null && this.tilesInView && (this.tilesInView as any)[tileId] === tile && (tile as any).current) {
             return super.deleteTile(tile);
         }
         const image = tile.image as any;

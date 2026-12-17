@@ -575,7 +575,9 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                     // 立即超限并在下一次 add 重新扩容，形成 expand/shrink 抖动。
                     let shrinkTarget = baseMax;
                     if (accountPins && pinnedCount > 0) {
-                        const minFeasible = pinnedCount + Math.max(8, Math.ceil(baseMax / 8));
+                        // 收缩下限同时计入 pinned 槽位与当前视口瓦片数 count，
+                        // 避免静置 5 秒收缩瞬间将仍在屏显示的瓦片挤出 LRU 导致白洞。
+                        const minFeasible = pinnedCount + count + Math.max(8, Math.ceil(baseMax / 8));
                         if (minFeasible > shrinkTarget) {
                             shrinkTarget = minFeasible;
                         }
@@ -703,7 +705,7 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                 //     tileParentRequestMaxZoomGap 内的进入请求队列）。
                 // 收敛后 parents 只剩"覆盖缺失区域的最精细一层"，帧间层级稳定。
                 // 设 GlobalConfig.tileNearestAncestorFallback === false 回退旧的整条链。
-                if (GlobalConfig.tileNearestAncestorFallback !== false && parents.length > 1) {
+                if (GlobalConfig.tileNearestAncestorFallback !== false && parents.length > 0) {
                     parents = this._selectNearestAncestors(parents);
                 }
                 // Always prioritize current-level tiles over parent fallback tiles.
@@ -1272,7 +1274,7 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                 let allUsable = true;
                 for (let dx = 0; dx < 2 && allUsable; dx++) {
                     for (let dy = 0; dy < 2; dy++) {
-                        const childId = layer._getTileId(node.x * 2 + dx, node.y * 2 + dy, cz);
+                        const childId = layer._getTileId(node.x * 2 + dx, node.y * 2 + dy, cz, node.layer);
                         if (!inGrid[childId]) {
                             continue;
                         }
@@ -1283,9 +1285,11 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                         }
                     }
                 }
-                // 网格内子节点存在且全部已可用 → 该节点区域被更精细的瓦片完全覆盖，不再绘制。
+                // 网格内子节点存在且全部已可用 → 该节点区域被更精细的瓦片完全覆盖，不再绘制，
+                // 同时向上层祖先传播已覆盖状态，确保 z-2/z-4 等隔层祖先也能逐级剔除。
                 // （子节点一个都不在网格里时无法判断覆盖关系，保守保留。）
                 if (inGridChildren > 0 && allUsable) {
+                    available[node.id] = 1;
                     continue;
                 }
                 keep.push(node);
@@ -1393,7 +1397,8 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
         }
 
         isTileCached(tileId: TileId) {
-            return !!(this.tileCache.get(tileId) || this.tilesInView[tileId]);
+            const cached = this.tileCache.peek(tileId) || this.tilesInView[tileId];
+            return !!(cached && cached.image);
         }
 
         isTileFadingIn(tileImage: Tile['image']) {
@@ -3608,6 +3613,11 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                 }
             } else {
                 cached = tilesInView[tileId];
+                // 防御已被 deleteTile 置空 image 的僵尸条目：立即移除以便正常重载，避免永久白洞
+                if (cached && !cached.image) {
+                    delete tilesInView[tileId];
+                    cached = null;
+                }
             }
             if (cached) {
                 cached.current = true;
@@ -3974,6 +3984,9 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             // Without this, tiles retained in snapshot arrays or other references keep
             // the native image memory alive longer than necessary.
             tile.image = null;
+            if (tileId != null && this.tilesInView && (this.tilesInView as any)[tileId] === tile) {
+                delete (this.tilesInView as any)[tileId];
+            }
         }
 
         //@internal

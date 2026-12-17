@@ -1906,6 +1906,9 @@ class VectorTileLayer extends maptalks.TileLayer {
      * @param options=null - options
      * @param options.tolerance=0 - identify tolerance in pixel
      * @param options.count=0 - result count
+     * @param options.multiple=false - return every hit inside the tolerance window (sorted by screen distance); default returns the nearest single hit per style
+     * @param options.cpuQuery=true - CPU 几何拾取优先（解析距离判定，不依赖 GPU 光栅化，细线也能精准命中）；
+     *                              未命中时自动回退 FBO 拾取（兼容 GLTF / 3DTiles / globe 等无法 CPU 查的图层）
      * @return data identified
      */
     identifyAtPoint(
@@ -1914,6 +1917,8 @@ class VectorTileLayer extends maptalks.TileLayer {
             tolerance?: number;
             count?: number;
             filter?: (feature: any) => boolean;
+            multiple?: boolean;
+            cpuQuery?: boolean;
         } = {},
     ): object[] {
         const map = this.getMap();
@@ -1922,24 +1927,47 @@ class VectorTileLayer extends maptalks.TileLayer {
             return [];
         }
         const dpr = map.getDevicePixelRatio();
-        // FBORayPicking 在设备像素坐标系（canvas.width/height）下工作，
-        // 所以 point 已乘 DPR；tolerance 也必须乘 DPR，否则 DPR=2 时
-        // 用户以为 10px 容差实际只有 5px 设备像素，线要素几乎必 miss。
-        // 默认值 3 是 Painter.pick 未显式传 tolerance 时的兜底，
-        // 这里显式传 3*dpr 保证 Painter.pick 的默认参数不会生效。
-        const toleranceInDevicePx = (options.tolerance ?? 3) * dpr;
-        let results = (renderer as any).pick(
-            point.x * dpr,
-            point.y * dpr,
-            { ...options, tolerance: toleranceInDevicePx },
-        );
-        // if (
-        //     (this.options as any)["features"] &&
-        //     (this.options as any)["features"] !== "id"
-        // ) {
-        //     // 将瓦片坐标转成经纬度坐标
-        //     results = this._convertPickedFeature(results);
-        // }
+        const multiple = !!options.multiple;
+        // 默认容差：CPU 路径按业务容差（默认 3 CSS px，叠在样式线宽半径之上）
+        const toleranceCssPx = options.tolerance ?? 3;
+
+        // ① CPU 几何拾取优先：解析距离判定，与线宽、DPR、亚像素对齐、倾斜透视全部无关，
+        //    细线也能稳定精准命中。
+        let results: any[] = [];
+        if (options.cpuQuery !== false && typeof (renderer as any).cpuPick === 'function') {
+            try {
+                results = (renderer as any).cpuPick(point.x, point.y, { tolerance: toleranceCssPx }) || [];
+            } catch (e) {
+                console.error('[VT identify] cpuPick failed, fallback to FBO picking', e);
+                results = [];
+            }
+        }
+
+        // ② FBO 拾取兜底：CPU 未命中（非矢量图层 / globe / 几何不可用）时走原 GPU 路径
+        if (!results.length) {
+            // FBORayPicking 在设备像素坐标系（canvas.width/height）下工作，
+            // 所以 point 已乘 DPR；tolerance 也必须乘 DPR，否则 DPR=2 时
+            // 用户以为 10px 容差实际只有 5px 设备像素，线要素几乎必 miss。
+            // 显式传 tolerance*dpr 保证 Painter.pick 的默认参数不会生效。
+            const toleranceInDevicePx = toleranceCssPx * dpr;
+            results = (renderer as any).pick(
+                point.x * dpr,
+                point.y * dpr,
+                { ...options, tolerance: toleranceInDevicePx },
+            );
+            if (multiple) {
+                // 多命中模式：按命中像素到点击点的屏幕距离升序（离点击点最近的在前）。
+                // offset 为设备像素距离，统一换算回 CSS 像素，便于业务层按屏幕感知排序。
+                results.sort((a: any, b: any) => {
+                    const da = (a && a.offset || 0) / dpr;
+                    const db = (b && b.offset || 0) / dpr;
+                    return da - db;
+                });
+            }
+        } else if (!multiple) {
+            // 单命中语义：CPU 路径天然返回全部命中（已按距离升序），只取最近的
+            results = results.slice(0, 1);
+        }
         //always _convertPickedFeature
         results = this._convertPickedFeature(results);
         if (options && options.filter) {

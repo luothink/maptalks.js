@@ -286,6 +286,17 @@ export default class BaseLayerWorker {
             // per-feature 的 JS 对象副本，瓦片只回传渲染所需的二进制几何 + id。
             const hydratable = !!this._hydratableFeatures;
 
+            // 【CPU 拾取】默认模式（features:true）下把要素几何编码为列式 typed array 回传，
+            // 供主线程 VectorTileLayer 的 CPU 几何拾取
+            // 读取要素几何做解析距离判定。不含 properties（已在 compactStore），开销远小于
+            // featuresFullJSON；受图层选项 cpuPicking 控制（默认开启）。
+            // 必须在下方 delete featureData.geometry 之前执行。
+            let cpuPickGeometryStore = null;
+            if (!hydratable && isDefault && this.options.cpuPicking !== false &&
+                this.options.binaryGeometryTransfer !== false) {
+                cpuPickGeometryStore = encodeFeatureGeometries(features);
+            }
+
             const needFullFeatureJSON = !hydratable && (
                 shouldEncodeFullFeatures(
                     this.options.features,
@@ -381,6 +392,18 @@ export default class BaseLayerWorker {
                 }
                 if (onlyId && missingIdCount > 0) {
                     console.warn(`[VectorTileLayer] ${missingIdCount}/${Object.keys(features).length} features have no id. Set 'featureIdProperty' option to extract id from properties, otherwise identifyAsync/pick cannot work in features:'id' mode.`);
+                }
+            }
+
+            // 【CPU 拾取】默认模式的几何二进制回传：挂到 data.data 并 transfer（零拷贝）。
+            // 主线程 _onReceiveMVTData 用 installLazyGeometries 给壳挂惰性 geometry getter，
+            // CPU 拾取按 __fea_idx 按需重建（渲染主流程零开销）。
+            if (cpuPickGeometryStore) {
+                data.data.geometryStore = cpuPickGeometryStore;
+                data.buffers = data.buffers || [];
+                const cpuPickBuffers = getGeometryTransferBuffers(cpuPickGeometryStore);
+                for (let i = 0; i < cpuPickBuffers.length; i++) {
+                    data.buffers.push(cpuPickBuffers[i]);
                 }
             }
 

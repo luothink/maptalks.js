@@ -368,28 +368,6 @@ export default class FBORayPicking {
         return this;
     }
 
-    pickAll(x, y, tolerance, uniforms, options) {
-        tolerance = getTolerance(tolerance);
-        const { meshIds, pickingIds, coords, points } = this._pick(x, y, tolerance, uniforms, options);
-        const results = [];
-        if (pickingIds && meshIds) {
-            const checked = {};
-            for (let i = 0; i < meshIds.length; i++) {
-                const key = `${pickingIds[i]}_${meshIds[i]}`;
-                if (meshIds[i] != null && pickingIds[i] != null && !checked[key]) {
-                    checked[key] = true;
-                    results.push({
-                        meshId: meshIds[i],
-                        pickingId: pickingIds[i],
-                        point: points[i] || null,
-                        coordinate: coords[i] || null
-                    });
-                }
-            }
-        }
-        return results;
-    }
-
     pick(x, y, tolerance, uniforms, options = {}) {
         tolerance = getTolerance(tolerance);
         const { meshIds, pickingIds, width, coords, points } = this._pick(x, y, tolerance, uniforms, options);
@@ -421,6 +399,46 @@ export default class FBORayPicking {
             meshId: null,
             point: null
         };
+    }
+
+    /**
+     * 拾取容差窗口内全部命中（按 meshId + pickingId 去重）。
+     * 返回项附带 offset：命中像素中心相对点击点 (x, y) 的像素距离（同一要素取窗口内
+     * 最近的那个像素），供上层按「离点击点由近到远」排序，返回容差窗口内的全部命中要素。
+     */
+    pickAll(x, y, tolerance, uniforms, options) {
+        tolerance = getTolerance(tolerance);
+        const { meshIds, pickingIds, coords, points, width, px, py } = this._pick(x, y, tolerance, uniforms, options);
+        const results = [];
+        if (pickingIds && meshIds) {
+            const nearest = {};
+            const fboHeight = this._fbo.height;
+            for (let i = 0; i < meshIds.length; i++) {
+                if (meshIds[i] == null || pickingIds[i] == null) continue;
+                const key = `${pickingIds[i]}_${meshIds[i]}`;
+                // 像素中心相对点击点 (x, y) 的偏移（设备像素）。
+                // 读取块以 FBO 坐标 (px, py) 为左下角、行主序；x/y 是屏幕语义（y 向下），
+                // 换回屏幕坐标：screenY = fboHeight - (py + row)。
+                const ox = (i % width) + px - x;
+                const oy = fboHeight - (Math.floor(i / width) + py) - y;
+                const offset = Math.hypot(ox, oy);
+                if (nearest[key] === undefined || offset < nearest[key].offset) {
+                    nearest[key] = {
+                        meshId: meshIds[i],
+                        pickingId: pickingIds[i],
+                        point: points[i] || null,
+                        coordinate: coords[i] || null,
+                        px: ox,
+                        py: oy,
+                        offset
+                    };
+                }
+            }
+            for (const key in nearest) {
+                results.push(nearest[key]);
+            }
+        }
+        return results;
     }
 
     _pick(x, y, tolerance, uniforms, options = {}) {
@@ -534,7 +552,7 @@ export default class FBORayPicking {
                 }
             }
         }
-        return { meshIds, pickingIds, coords, points, width, height };
+        return { meshIds, pickingIds, coords, points, width, height, px, py };
     }
 
     _convertPickPoint(point) {

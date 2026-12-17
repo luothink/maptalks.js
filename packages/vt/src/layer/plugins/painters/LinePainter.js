@@ -491,6 +491,12 @@ class LinePainter extends BasicPainter {
             const isVectorTile = this.layer instanceof maptalks.TileLayer;
             const defines = { 'PICKING_MODE': 1 };
             defines['LINESOFAR_TYPE'] = isVectorTile ? 'u32' : 'f32';
+            // 拾取 pass 专用线宽下限（px）：图层选项 pickingLineWidth 控制，默认 0 = 不加粗。
+            // 见 line.vert 中 PICKING_MIN_LINE_WIDTH 的说明。
+            const pickingLineWidth = BasicPainter.getPickingMinLineWidth(this.layer, this.sceneConfig);
+            if (pickingLineWidth > 0) {
+                defines['PICKING_MIN_LINE_WIDTH'] = pickingLineWidth;
+            }
             this.picking = [new reshader.FBORayPicking(
                 this.renderer,
                 {

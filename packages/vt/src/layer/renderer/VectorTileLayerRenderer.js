@@ -4,7 +4,7 @@ import WorkerConnection from './worker/WorkerConnection';
 import { EMPTY_VECTOR_TILE } from '../core/Constant';
 import DebugPainter from './utils/DebugPainter';
 import TileStencilRenderer from './stencil/TileStencilRenderer';
-import { extend, pushIn, getCentiMeterScale, isNil, isFunction, wrapVTFeatureGeometryInfo } from '../../common/Util';
+import { extend, pushIn, getCentiMeterScale, isNil, isFunction, isNumber, wrapVTFeatureGeometryInfo } from '../../common/Util';
 import { default as convertToPainterFeatures, oldPropsKey, clearStringPool } from './utils/convert_to_painter_features';
 import { createLazyPainterFeatures, mergeLazyFeatures } from './utils/lazy_painter_features';
 import { installLazyGeometries } from '../../common/BinaryGeometryStore';
@@ -1080,6 +1080,9 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
         // 【§20.4】二进制几何回传：给被编码的 feature 挂惰性 geometry getter，
         // identify/pick 首次读取时按 MVT 点对象数组重建；渲染主流程零开销。
         // 必须在 _parseMVTData / 入队之前完成（解析阶段会消费 features）。
+        // 【CPU 拾取】默认模式（features:true）的壳容器非数组，installLazyGeometries
+        // 不适用；geometryStore 随 data 带到 tileData，由 Painter.cpuPick 按
+        // feature.__fea_idx 直接 reconstructGeometry（零物化）。
         if (data && data.geometryStore && data.features) {
             installLazyGeometries(data.features, data.geometryStore);
         }
@@ -3344,7 +3347,13 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
         return tileData.styleCounter === this._styleCounter;
     }
 
-    pick(x, y, options) {
+    /**
+     * CPU 几何拾取（不依赖 GPU 光栅化）。
+     * x, y 为容器 CSS 像素坐标（与 pick 不同，pick 是设备像素）。
+     * 遍历当前帧可见插件的在屏 mesh，对每个要素做解析距离判定，返回全部命中（按距离升序）。
+     * 只处理矢量要素；GLTF / 3DTiles 等非矢量插件由 Painter.cpuPick 返回空，需 FBO 兜底。
+     */
+    cpuPick(x, y, options = {}) {
         const hits = [];
         if (!this.layer.isVisible()) {
             return hits;
@@ -3358,12 +3367,57 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
             if (sceneConfig.picking === false) {
                 return;
             }
+            if (!plugin.isVisible()) {
+                return;
+            }
+            const tol = isNumber(options.tolerance) ? options.tolerance : 0;
+            const picked = plugin.cpuPick(x, y, { tolerance: tol });
+            for (let i = 0; i < picked.length; i++) {
+                picked[i].type = plugin.getType();
+                hits.push(picked[i]);
+            }
+        });
+        hits.forEach(item => {
+            const data = item.data || {};
+            const tile = data.tile;
+            if (tile) {
+                const tileCacheItem = this.tileCache.get(tile.id) || {};
+                wrapVTFeatureGeometryInfo(this.layer.options.features, tileCacheItem.image, [data]);
+            }
+        });
+        return hits;
+    }
+
+    pick(x, y, options) {
+        const hits = [];
+        if (!this.layer.isVisible()) {
+            return hits;
+        }
+        const multiple = !!(options && options.multiple);
+        const plugins = this._getFramePlugins();
+        plugins.forEach((plugin) => {
+            if (!plugin) {
+                return;
+            }
+            const sceneConfig = plugin.painter && plugin.painter.sceneConfig;
+            if (sceneConfig.picking === false) {
+                return;
+            }
             const visible = plugin.isVisible();
             if (!visible) {
                 return;
             }
-            const picked = plugin.pick(x, y, options.tolerance);
-            if (picked) {
+            const picked = plugin.pick(x, y, options.tolerance, options);
+            if (!picked) {
+                return;
+            }
+            if (multiple) {
+                // 多命中模式：painter 返回结果数组，逐项打上 plugin 类型后合并
+                for (let i = 0; i < picked.length; i++) {
+                    picked[i].type = plugin.getType();
+                    hits.push(picked[i]);
+                }
+            } else {
                 picked.type = plugin.getType();
                 hits.push(picked);
             }

@@ -200,6 +200,15 @@ void main() {
     #else
         float myLineWidth = lineWidth * layerScale;
     #endif
+    #if defined(PICKING_MODE) && defined(PICKING_MIN_LINE_WIDTH)
+        // 拾取 pass 专用线宽下限（提供稳定的查询容差）：
+        // FBO 颜色拾取只能命中「真实光栅化出 ID 的像素」，细线（如 0.8px）在关闭混合的
+        // 拾取 FBO 里是硬边光栅化，容差窗口内常常一个像素中心都盖不到，表现为
+        // 「点在线上却选不中」。拾取 FBO 用户不可见，加粗不影响渲染效果。
+        // 拾取线宽 = max(样式线宽, PICKING_MIN_LINE_WIDTH - 2 * ANTIALIASING)，
+        // 使几何外扩后的总宽不小于 PICKING_MIN_LINE_WIDTH px。
+        myLineWidth = max(myLineWidth, PICKING_MIN_LINE_WIDTH - 2.0 * ANTIALIASING);
+    #endif
     float halfwidth = myLineWidth / 2.0 + strokeWidth;
     // offset = -1.0 * offset;
 

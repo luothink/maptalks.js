@@ -666,11 +666,19 @@ function createPainterPlugin(type, Painter) {
             return painter.updateSymbol(symbol, all);
         },
 
-        pick: function (x, y, tolerance) {
+        pick: function (x, y, tolerance, options) {
             if (this.painter && this.painter.pick) {
-                return this.painter.pick(x, y, tolerance);
+                return this.painter.pick(x, y, tolerance, options);
             }
-            return null;
+            return options && options.multiple ? [] : null;
+        },
+
+        // CPU 几何拾取（容器 CSS 像素坐标），非矢量 painter 无此方法返回空数组
+        cpuPick: function (x, y, options) {
+            if (this.painter && this.painter.cpuPick) {
+                return this.painter.cpuPick(x, y, options) || [];
+            }
+            return [];
         },
 
         deleteTile: function (context) {

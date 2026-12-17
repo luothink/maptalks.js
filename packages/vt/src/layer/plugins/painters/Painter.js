@@ -10,6 +10,8 @@ import deepEuqal from 'fast-deep-equal';
 import { oldPropsKey, externalPropsKey } from '../../renderer/utils/convert_to_painter_features';
 import { generatePickingIndiceIndex } from '../../../packer/pack/util/util';
 import { INVALID_ALTITUDE } from '../../../common/Constant';
+import { hitTestGeometry, geometryBBox } from '../../util/cpu_pick';
+import { reconstructGeometry } from '../../../common/BinaryGeometryStore';
 
 const { SYMBOLS_NEED_REBUILD_IN_VT, StyleUtil, FuncTypeUtil } = getVectorPacker();
 
@@ -37,6 +39,87 @@ function getDefaultGlobeTileMercator() {
     return GLOBE_TILE_MERCATOR_DEFAULT;
 }
 
+/**
+ * 瓦片 MVT 几何 → 屏幕像素几何（与 hitTestGeometry 的输入形态一致）。
+ *   点(1)：{x,y} → {x,y}；[{x,y}...] → [{x,y}...]
+ *   线(2)：[[{x,y}...]] / 面环(3)：[[[{x,y}...]...]]
+ * 任一顶点投影失败则整条折线放弃（返回 null），避免用残缺几何误判。
+ */
+function toScreenGeometry(geomType, geometry, proj) {
+    const project = proj.project;
+    const projectRing = (ring) => {
+        const out = new Array(ring.length);
+        for (let i = 0; i < ring.length; i++) {
+            const c = ring[i];
+            const tx = typeof c.x === 'number' ? c.x : c[0];
+            const ty = typeof c.y === 'number' ? c.y : c[1];
+            const p = project(tx, ty);
+            if (!p) return null;
+            out[i] = p;
+        }
+        return out;
+    };
+    // 把任意嵌套的点集合展平成 [{x,y}, ...]（点要素可能是 {x,y} / [{x,y}] / [[{x,y}]] 三种形态：
+    // reconstructGeometry 对 ringCount=1 的单点返回 [[{x,y}]]，对 flat 返回 {x,y}，
+    // feature.geometry 自带时可能是 [{x,y},...]）
+    const flattenPoints = (g, out) => {
+        if (!g) return out;
+        if (Array.isArray(g)) {
+            for (let i = 0; i < g.length; i++) flattenPoints(g[i], out);
+            return out;
+        }
+        if (typeof g.x === 'number' || (Array.isArray(g) && typeof g[0] === 'number')) out.push(g);
+        return out;
+    };
+    if (geomType === 1) {
+        const flat = flattenPoints(geometry, []);
+        if (!flat.length) return null;
+        const pts = [];
+        for (let i = 0; i < flat.length; i++) {
+            const c = flat[i];
+            const p = project(typeof c.x === 'number' ? c.x : c[0], typeof c.y === 'number' ? c.y : c[1]);
+            if (!p) return null;
+            pts.push(p);
+        }
+        return pts;
+    }
+    if (geomType === 2 || geomType === 3) {
+        // 线：[[{x,y}...]]（单线，reconstructGeometry 的 rings 形态）或 [[[...]]...]（多线）
+        // 面：环数组 [[[...]]...]。两种形态统一处理：每个 ring 投影，保持嵌套结构。
+        // 注意单线也可能是 flat 形态 [{x,y},...]（feature.geometry 自带时），需兼容。
+        if (geometry.length && !Array.isArray(geometry[0])) {
+            const ring = projectRing(geometry);
+            return ring ? [ring] : null;
+        }
+        const rings = [];
+        for (let i = 0; i < geometry.length; i++) {
+            const ring = projectRing(geometry[i]);
+            if (!ring) return null;
+            rings.push(ring);
+        }
+        return rings;
+    }
+    return null;
+}
+
+/**
+ * symbol 的宽度值 → CSS 像素数。支持数字与 [stop, value] 插值数组（取最大 stop）。
+ * function-type 对象（data-driven）无法静态求值，返回 fallback。
+ */
+function toPx(v, fallback) {
+    if (isNumber(v)) return v;
+    if (Array.isArray(v)) {
+        // [zoom, value, zoom, value, ...] 或 [[zoom, value], ...]
+        let max = fallback;
+        for (let i = 0; i < v.length; i++) {
+            const item = Array.isArray(v[i]) ? v[i][1] : (i % 2 === 1 ? v[i] : null);
+            if (isNumber(item) && item > max) max = item;
+        }
+        return max;
+    }
+    return fallback;
+}
+
 const level0Filter = mesh => {
     return mesh.properties.level === 0;
 };
@@ -48,6 +131,29 @@ const levelNFilter = mesh => {
 class Painter {
     static getBloomSymbol() {
         return ['bloom'];
+    }
+
+    /**
+     * 拾取 pass 专用线宽下限（px）。
+     *
+     * FBO 颜色拾取只能命中「真实光栅化出 ID 的像素」：拾取 pass 复用渲染顶点着色器，线宽
+     * 与屏幕一致，细线（如 0.8px）在关闭混合的拾取 FBO 里是硬边光栅化，identify 的容差
+     * 窗口内常常一个像素中心都盖不到，表现为「点在线上却选不中」。拾取 FBO 用户不可见，
+     * 加粗到下限不影响渲染效果，用于提供稳定的查询容差。
+     *
+     * 取值优先级：图层选项 layer.options.pickingLineWidth → style 的 sceneConfig.pickingLineWidth。
+     * 单位为 CSS 像素；返回值会被 round 成非负整数作为 GLSL 宏字面量，0 表示不启用。
+     * 必须是 static 方法而非模块顶层 `Painter.xxx = ...` 赋值：class 声明不会提升，
+     * 后者在 vite dev 预打包重排后会触发 "Cannot access 'Painter' before initialization"。
+     * @param {Object} layer - VectorTileLayer / VectorLayer
+     * @param {Object} [sceneConfig] - style 的 sceneConfig
+     * @return {Number}
+     */
+    static getPickingMinLineWidth(layer, sceneConfig) {
+        const layerOpt = layer && layer.options && layer.options.pickingLineWidth;
+        const cfgOpt = sceneConfig && sceneConfig.pickingLineWidth;
+        const v = isNumber(layerOpt) ? layerOpt : (isNumber(cfgOpt) ? cfgOpt : 0);
+        return Math.max(0, Math.round(v));
     }
 
     constructor(regl, layer, symbol, sceneConfig, pluginIndex, dataConfig) {
@@ -904,16 +1010,348 @@ class Painter {
         };
     }
 
-    pick(x, y, tolerance = 3) {
-        if (!this.layer.options['picking'] || this.sceneConfig.picking === false) {
+    /**
+     * 把 FBORayPicking 的单个命中（pick / pickAll 的返回项）转换成 identify 结果项。
+     * mesh 已被回收（geometry 不存在）时返回 null。
+     */
+    _toPickResult(picked, picking) {
+        const { meshId, pickingId, point } = picked;
+        const mesh = (meshId === 0 || meshId) && picking.getMeshAt(meshId);
+        if (!mesh || !mesh.geometry) {
+            //有可能mesh已经被回收，geometry不再存在
             return null;
         }
-        if (!this.pickingFBO || !this.picking) {
+        let props = mesh.geometry.properties;
+        if (!props.features) {
+            //GLTFPhongPainter中，因为geometry是gltf数据，由全部的tile共享，features是存储在mesh上的
+            props = mesh.properties;
+        }
+        if (point && point.length) {
+            point[0] = Math.round(point[0] * 1E5) / 1E5;
+            point[1] = Math.round(point[1] * 1E5) / 1E5;
+            point[2] = Math.round(point[2] * 1E5) / 1E5;
+        }
+        const result = {
+            data: this._convertProxyFeature(props && props.features && props.features[pickingId]),
+            point,
+            coordinate: picked.coordinate,
+            plugin: this.pluginIndex,
+        };
+        if (!isNil(mesh.properties.nodeIndex)) {
+            if (!result.data) {
+                result.data = {};
+            }
+            result.data.nodeIndex = mesh.properties.nodeIndex;
+        }
+        // const idMap = mesh.geometry.properties.feaPickingIdMap;
+        // if (idMap) {
+        //     result.featureId = idMap[pickingId];
+        // }
+        return result;
+    }
+
+    /**
+     * 拾取容差窗口内全部命中要素（options.multiple 为 true 时启用）。
+     *
+     * 默认的 pick() 在容差窗口内只返回「离点击点最近的一个像素」上的一个要素：当点击处
+     * 叠压多个要素（管点压在管线上、粗管压细管、多根管并行）时，被遮住的要素无论怎么点
+     * 都选不中。multiple 模式遍历窗口内全部像素，按 (meshId, pickingId) 去重后返回全部命中，
+     * 每一项附带 offset（命中像素相对点击点的设备像素距离），供上层按距离排序 / 循环切换。
+     * 适用于需要遍历或循环切换重叠要素的场景。
+     */
+    _pickAll(x, y, tolerance, uniforms, map) {
+        const results = [];
+        for (let i = 0; i < this.picking.length; i++) {
+            const picking = this.picking[i];
+            try {
+                picking.render(this._getPickableMeshes(), uniforms, true);
+            } catch (e) {
+                console.error('[VT pick] picking.render failed in painter', this.pluginIndex, this.sceneConfig && this.sceneConfig.type, e);
+                continue;
+            }
+            if (!picking.getRenderedMeshes().length) {
+                continue;
+            }
+            // globe：用球面相机矩阵重建拾取点（与渲染 morph 的矩阵一致）
+            const isGlobe = GlobeUtil && GlobeUtil.isGlobeRendering(map);
+            const all = picking.pickAll(x, y, tolerance, uniforms, {
+                viewMatrix: isGlobe && map._globeViewMatrix ? map._globeViewMatrix : map.viewMatrix,
+                projMatrix: isGlobe && map._globeProjMatrix ? map._globeProjMatrix : map.projMatrix,
+                returnPoint: this.layer.options['pickingPoint'] && this.sceneConfig.pickingPoint !== false,
+                logDepthBufFC: 2.0 / (Math.log(map.cameraFar + 1.0) / Math.LN2)
+            });
+            for (let j = 0; j < all.length; j++) {
+                const result = this._toPickResult(all[j], picking);
+                if (!result) continue;
+                result.offset = all[j].offset || 0;
+                results.push(result);
+            }
+        }
+        return results;
+    }
+
+    /**
+     * CPU 几何拾取（不依赖 GPU 光栅化）。
+     *
+     * x, y 为容器 CSS 像素坐标。对当前真实在屏的每个 mesh（与 FBO 拾取同一份数据源，
+     * 保证「所见即所得」），把点击点反投到该 mesh 的瓦片坐标（MVT extent 空间），
+     * 对每个要素做解析距离判定：点击点到线段的距离 ≤ lineWidth/2 + tolerance 即命中。
+     * 0.8px 的细线与 10px 的粗线命中精度完全一致，这是 FBO 颜色拾取做不到的。
+     *
+     * 返回与 FBO pick 同构的结果数组（已按屏幕距离升序）：
+     *   [{ data: {feature, tile}, point, coordinate, plugin, offset }]
+     * 其中 offset 为「点击点到要素的屏幕像素距离」，供上层按距离排序 / 循环切换。
+     *
+     * 只支持线 / 面 / 点三类矢量要素；GLTF / 3DTiles 等非矢量 mesh 返回空，由 FBO 兜底。
+     */
+    cpuPick(x, y, options = {}) {
+        const map = this.getMap();
+        if (!map || !this.scene) return [];
+        const tolerance = isNumber(options.tolerance) ? options.tolerance : 0;
+        const meshes = this._getPickableMeshes();
+        if (!meshes.length) return [];
+        const results = [];
+        // globe 模式下平面反算不对应屏幕位置，跳过 CPU 拾取交给 FBO
+        if (GlobeUtil && GlobeUtil.isGlobeRendering(map)) return results;
+        const renderer = this.layer.getRenderer();
+        const tileCache = renderer && renderer.tileCache;
+        let tileConfig;
+        try {
+            tileConfig = this.layer['_getTileConfig']();
+        } catch (e) {
+            return results;
+        }
+        // 粗筛半径（屏幕像素）：业务容差 + 最大线宽半径，再加 2px 投影取整余量
+        const maxRadiusPx = tolerance + this._getMaxSymbolWidthPx() * 0.5 + 2;
+        const tmpCoord = new maptalks.Coordinate(0, 0);
+        const tmpPoint = new maptalks.Point(0, 0);
+        // 瓦片 → 屏幕投影缓存：同一瓦片的多个 mesh 共享（key 为 tile.id）
+        const tileProjCache = {};
+
+        for (let i = 0; i < meshes.length; i++) {
+            const mesh = meshes[i];
+            let props = mesh.geometry && mesh.geometry.properties;
+            if (!props || !props.features) props = mesh.properties;
+            const features = props && props.features;
+            const tile = props && props.tile;
+            if (!features || !tile) continue;
+            const extent = tile.extent || props.tileExtent || 8192;
+            const tileRes = props.tileResolution || (map.getSpatialReference && map.getSpatialReference().getResolution(tile.z));
+            if (!tileRes) continue;
+
+            // 几何数据源：优先 feature 自带（featuresFullJSON / 非 VT 图层），
+            // 否则从该瓦片的二进制 geometryStore 按 __fea_idx 按需重建（默认模式）
+            let geometryStore = null;
+            if (tileCache && tile.id != null) {
+                const cached = tileCache.get(tile.id);
+                geometryStore = cached && cached.image && cached.image.geometryStore;
+            }
+
+            // 瓦片四角 → 屏幕，得该瓦片的屏幕包围盒 + 「瓦片单位 → 屏幕」的投影器。
+            // 用地图真实相机矩阵（coordToContainerPoint），pitch / bearing 自然正确，
+            // 这是 FBO 拾取之外唯一能在倾斜视角下精确判定的路径。
+            const projKey = tile.id != null ? tile.id : (tile.x + '_' + tile.y + '_' + tile.z);
+            let proj = tileProjCache[projKey];
+            if (!proj) {
+                proj = this._buildTileProjector(map, tileConfig, tile, extent, tileRes, tmpCoord, tmpPoint);
+                if (!proj) continue;
+                tileProjCache[projKey] = proj;
+            }
+            // 瓦片屏幕包围盒粗筛：点击点不在（扩粗筛半径后的）瓦片范围内则整片跳过
+            if (x < proj.minX - maxRadiusPx || x > proj.maxX + maxRadiusPx ||
+                y < proj.minY - maxRadiusPx || y > proj.maxY + maxRadiusPx) {
+                continue;
+            }
+            // 该 mesh 的线宽半径（屏幕像素，所有要素共用 material，一次计算）
+            const lineRadiusPx = this._getFeatureWidthPx(mesh) * 0.5;
+
+            // 要素级粗筛（瓦片坐标空间，纯算术）：把点击点精确反投到瓦片坐标。
+            // containerPointToCoord 对地面平面求交，含 pitch / bearing 的真实相机逆矩阵，
+            // 管网贴地故结果精确——不能用瓦片中心的局部比例做近似反投
+            // （真机实测 pitch 60° 时偏差 100+ 瓦片单位，误杀目标要素）。
+            const clickTU = proj.unproject(x, y);
+            if (!clickTU) continue;
+            // 点击点处的局部「屏幕像素 → 瓦片单位」比例（倾斜下随深度变化，必须就地实测）。
+            // 取 ±1px 两个方向的最大值，粗筛半径只会偏大不会漏。
+            const tu1 = proj.unproject(x + 1, y), tu2 = proj.unproject(x, y + 1);
+            if (!tu1 || !tu2) continue;
+            const pxPerTU = Math.max(Math.hypot(tu1.x - clickTU.x, tu1.y - clickTU.y), Math.hypot(tu2.x - clickTU.x, tu2.y - clickTU.y));
+            if (!(pxPerTU > 0) || !isFinite(pxPerTU)) continue;
+            const coarsePadTU = maxRadiusPx / pxPerTU;
+
+            // features 可能是数组或按 pickingId 索引的对象；两者都用 for-in 遍历
+            for (const key in features) {
+                const item = features[key];
+                if (!item) continue;
+                const feature = item.feature || item;
+                const geomType = isNumber(feature.type) ? feature.type : 0;
+                if (!geomType) continue;
+                // 取几何：自带 → store 重建
+                let geometry = feature.geometry;
+                let fromStore = false;
+                if (geometry && geometry.coordinates) geometry = geometry.coordinates;
+                if (!geometry && geometryStore && feature.__fea_idx != null) {
+                    geometry = reconstructGeometry(geometryStore, feature.__fea_idx);
+                    fromStore = true;
+                }
+                if (!geometry) continue;
+                // 粗筛：几何包围盒（瓦片坐标）与反投点击点的距离 > 粗筛半径则跳过，
+                // 避免对每个要素都做逐顶点屏幕投影（22 万要素时这是唯一的性能保障）
+                const bbox = geometryBBox(geomType, geometry);
+                if (bbox && (clickTU.x < bbox.minX - coarsePadTU || clickTU.x > bbox.maxX + coarsePadTU ||
+                    clickTU.y < bbox.minY - coarsePadTU || clickTU.y > bbox.maxY + coarsePadTU)) {
+                    continue;
+                }
+                // 瓦片几何 → 屏幕像素折线
+                const screenGeom = toScreenGeometry(geomType, geometry, proj);
+                if (!screenGeom) continue;
+                // 屏幕空间解析判定：点到线段的精确距离
+                const test = hitTestGeometry(geomType, screenGeom, x, y, maxRadiusPx);
+                if (!test.hit) continue;
+                // 精判：线/点用线宽半径，面只用容差
+                const radiusPx = geomType === 3 ? tolerance : tolerance + lineRadiusPx;
+                if (test.dist > radiusPx) continue;
+                // 距离 → 屏幕像素（线宽内部按 0 计），供上层按「离点击点多远」排序
+                const distPx = Math.max(0, test.dist - (radiusPx - tolerance));
+                const data = this._convertProxyFeature(item);
+                if (fromStore && data && data.feature) {
+                    // store 重建的几何挂回 feature，供 VectorTileLayer._convertPickedFeature
+                    // 转经纬度。形态必须与 wrapVTFeatureGeometryInfo 经 featuresFullJSON
+                    // 回填的一致：geometry 是 loadGeometry() 的 MVT 点对象数组本身
+                    // （非 {coordinates} 包装），isMVTCoordinates 标记挂在数组上，
+                    // 几何类型由 feature.type（数字 1/2/3）提供。
+                    data.feature = extend({}, data.feature);
+                    data.feature.geometry = geometry;
+                    if (geometry && !geometry.isMVTCoordinates) {
+                        try { geometry.isMVTCoordinates = true; } catch (e) { /* frozen array: skip */ }
+                    }
+                }
+                results.push({
+                    data: Object.assign({}, data, { tile }),
+                    point: null,
+                    coordinate: null,
+                    plugin: this.pluginIndex,
+                    offset: distPx,
+                    geomType,
+                });
+            }
+        }
+        results.sort((a, b) => a.offset - b.offset);
+        return results;
+    }
+
+    /**
+     * 构建「瓦片 MVT 坐标 → 屏幕 CSS 像素」的投影器，并返回该瓦片的屏幕包围盒。
+     *
+     * MVT 坐标 (tx, ty) → 瓦片点位 (nw.x + tx/tileScale, nw.y - ty/tileScale)
+     *   → 经纬度 → coordToContainerPoint（真实相机矩阵，pitch / bearing 自然正确）。
+     * 返回 null 表示该瓦片无法投影（如 nw 取不到）。
+     */
+    _buildTileProjector(map, tileConfig, tile, extent, tileRes, tmpCoord, tmpPoint) {
+        let nw;
+        try {
+            nw = tileConfig.getTilePointNW(tile.x, tile.y, tileRes);
+        } catch (e) {
             return null;
+        }
+        if (!nw) return null;
+        const tileSize = this.layer.getTileSize().width;
+        const tileScale = extent / tileSize;
+        // 瓦片点位 → 经纬度（projection 坐标系，tileRes 为该点位的分辨率）
+        const toCoord = (tx, ty, out) => {
+            out.x = nw.x + tx / tileScale;
+            out.y = nw.y - ty / tileScale;
+            return map.pointAtResToCoord(out, tileRes, tmpCoord);
+        };
+        const nwPt = new maptalks.Point(0, 0);
+        const project = (tx, ty) => {
+            const c = toCoord(tx, ty, nwPt);
+            const p = map.coordToContainerPoint(c, undefined, tmpPoint);
+            return p ? { x: p.x, y: p.y } : null;
+        };
+        // 屏幕像素 → 瓦片坐标 的精确逆算（粗筛用）：containerPointToCoord 对地面
+        // 平面求交（含 pitch / bearing 的真实相机逆矩阵），管网贴地故结果精确。
+        // 这样要素级粗筛在瓦片坐标空间做纯算术判定，不需要逐要素投影。
+        const tmpPt2 = new maptalks.Point(0, 0);
+        const unproject = (sx, sy) => {
+            tmpPt2.x = sx; tmpPt2.y = sy;
+            const c = map.containerPointToCoord(tmpPt2, tmpCoord);
+            if (!c) return null;
+            const pt = map.coordToPointAtRes(c, tileRes, nwPt);
+            if (!pt) return null;
+            return { x: (pt.x - nw.x) * tileScale, y: (nw.y - pt.y) * tileScale };
+        };
+        // 瓦片四角 → 屏幕包围盒（粗筛用）。倾斜视角下瓦片是梯形，四角包围盒是其外接矩形，保守不漏。
+        const corners = [project(0, 0), project(extent, 0), project(extent, extent), project(0, extent)];
+        let valid = true;
+        for (let i = 0; i < corners.length; i++) {
+            if (!corners[i]) { valid = false; break; }
+        }
+        if (!valid) return null;
+        const minX = Math.min(corners[0].x, corners[1].x, corners[2].x, corners[3].x);
+        const maxX = Math.max(corners[0].x, corners[1].x, corners[2].x, corners[3].x);
+        const minY = Math.min(corners[0].y, corners[1].y, corners[2].y, corners[3].y);
+        const maxY = Math.max(corners[0].y, corners[1].y, corners[2].y, corners[3].y);
+        return { project, unproject, minX, minY, maxX, maxY, nw, tileScale, extent };
+    }
+
+    /** 当前 painter 各 symbol 中最大的线宽/点宽（CSS px），用于粗筛半径 */
+    _getMaxSymbolWidthPx() {
+        if (this._maxSymbolWidthPx != null) return this._maxSymbolWidthPx;
+        let max = 0;
+        for (let i = 0; i < this.symbolDef.length; i++) {
+            const s = this.symbolDef[i];
+            if (!s) continue;
+            const w = Math.max(
+                toPx(s.lineWidth, 0), toPx(s.markerWidth, 0),
+                toPx(s.textSize, 0), toPx(s.markerHeight, 0)
+            );
+            if (w > max) max = w;
+        }
+        this._maxSymbolWidthPx = max;
+        return max;
+    }
+
+    /**
+     * 单个要素的线宽/点宽（CSS px）：优先读该 mesh 的 material（已按 zoom 插值，最接近屏幕所见），
+     * 回退到 symbolDef 的静态值。data-driven 线宽（aLineWidth 逐要素属性）无法在 CPU 侧逐要素还原，
+     * 取 symbol 中该层的最大值作为半径，宁可略宽不可漏选。
+     */
+    _getFeatureWidthPx(mesh) {
+        let w = 0;
+        const material = mesh && mesh.material;
+        if (material) {
+            const lw = material.get('lineWidth');
+            const mw = material.get('markerWidth');
+            const mh = material.get('markerHeight');
+            const ts = material.get('textSize');
+            if (isNumber(lw)) w = Math.max(w, lw);
+            if (isNumber(mw)) w = Math.max(w, mw);
+            if (isNumber(mh)) w = Math.max(w, mh);
+            if (isNumber(ts)) w = Math.max(w, ts);
+        }
+        if (w > 0) return w;
+        for (let i = 0; i < this.symbolDef.length; i++) {
+            const s = this.symbolDef[i];
+            if (!s) continue;
+            w = Math.max(w, toPx(s.lineWidth, 0), toPx(s.markerWidth, 0), toPx(s.markerHeight, 0), toPx(s.textSize, 0));
+        }
+        return w;
+    }
+
+    pick(x, y, tolerance = 3, options = {}) {
+        if (!this.layer.options['picking'] || this.sceneConfig.picking === false) {
+            return options && options.multiple ? [] : null;
+        }
+        if (!this.pickingFBO || !this.picking) {
+            return options && options.multiple ? [] : null;
         }
         const map = this.getMap();
         const uniforms = this.getUniformValues(map);
         this._setLayerUniforms(uniforms);
+        if (options && options.multiple) {
+            return this._pickAll(x, y, tolerance, uniforms, map);
+        }
         // 拾取前过滤掉 geometry 数据不完整的 mesh（瓦片过渡/回收期可能出现 aPosition 已被
         // arrayPool 回收但 mesh 尚未从 scene 移除的瞬态），否则 picking render 会在 regl batch
         // 内抛 "Cannot read properties of undefined (reading '0')" 让整个 identify 失败。
@@ -940,39 +1378,10 @@ class Painter {
                     logDepthBufFC: 2.0 / (Math.log(map.cameraFar + 1.0) / Math.LN2)
                 });
             }
-            const { meshId, pickingId, point } = picked;
-            const mesh = (meshId === 0 || meshId) && picking.getMeshAt(meshId);
-            if (!mesh || !mesh.geometry) {
-                //有可能mesh已经被回收，geometry不再存在
-                continue;
+            const result = this._toPickResult(picked, picking);
+            if (result) {
+                return result;
             }
-            let props = mesh.geometry.properties;
-            if (!props.features) {
-                //GLTFPhongPainter中，因为geometry是gltf数据，由全部的tile共享，features是存储在mesh上的
-                props = mesh.properties;
-            }
-            if (point && point.length) {
-                point[0] = Math.round(point[0] * 1E5) / 1E5;
-                point[1] = Math.round(point[1] * 1E5) / 1E5;
-                point[2] = Math.round(point[2] * 1E5) / 1E5;
-            }
-            const result = {
-                data: this._convertProxyFeature(props && props.features && props.features[pickingId]),
-                point,
-                coordinate: picked.coordinate,
-                plugin: this.pluginIndex,
-            };
-            if (!isNil(mesh.properties.nodeIndex)) {
-                if (!result.data) {
-                    result.data = {};
-                }
-                result.data.nodeIndex = mesh.properties.nodeIndex;
-            }
-            // const idMap = mesh.geometry.properties.feaPickingIdMap;
-            // if (idMap) {
-            //     result.featureId = idMap[pickingId];
-            // }
-            return result;
         }
         return null;
     }
@@ -1130,6 +1539,8 @@ class Painter {
         if (!this._symbol) {
             return false;
         }
+        // 样式变更后粗筛半径需重算
+        this._maxSymbolWidthPx = null;
         const refresh = this._isNeedRefreshStyle(this.symbolDef[i] || {}, all);
         if (this._invisibleWhenCreated[i] && all.visible !== false) {
             this._invisibleWhenCreated[i] = false;
@@ -1860,7 +2271,12 @@ function convertHighlights(mesh, layer, inputHighlights) {
     if (!properties) {
         return new Map();
     }
-    const { aPickingId, feaIdPickingMap, features } = properties;
+    // aPickingId：text / fn-type 路径挂在 properties 上，line / fill 等 painter 只在
+    // geometry.data 上。之前只读 properties，line mesh 的 filter 高亮分支永远不执行——
+    // 字符串 id 的图层（featureIds 是 TypedArray 存不了字符串，没有 feaIdPickingMap）
+    // filter 又不跑，表现为「只有文字注记被高亮、管线本身不高亮」。
+    const { feaIdPickingMap, features } = properties;
+    const aPickingId = properties.aPickingId || (mesh.geometry && mesh.geometry.data && mesh.geometry.data.aPickingId) || null;
     const highlights = new Map();
     const names = inputHighlights.keys();
     for (const name of names) {
