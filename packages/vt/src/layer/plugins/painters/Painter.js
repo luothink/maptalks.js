@@ -954,6 +954,13 @@ class Painter {
             if (ok && geometry.getDrawCount && !geometry.getDrawCount()) {
                 ok = false;
             }
+            // 拾取 pass 的着色器固定按 HAS_PICKING_ID=1 读顶点属性 aPickingId（见 gl/shaderlib fbo_picking.vert）。
+            // 点击无矢量要素处时，部分 painter 的 mesh 尚无该属性（瓦片过渡 / 回收期 / 空拾取），
+            // regl 在 batch 内读属性缓冲会抛 "Cannot read properties of undefined (reading '0')"。
+            // 无 picking id 的 mesh 不可能命中任何要素，这里一并剔除。
+            if (ok && (!data || data.aPickingId == null || data.aPickingId.length === 0)) {
+                ok = false;
+            }
             if (ok) {
                 result.push(mesh);
             }
@@ -1066,7 +1073,9 @@ class Painter {
             try {
                 picking.render(this._getPickableMeshes(), uniforms, true);
             } catch (e) {
-                console.error('[VT pick] picking.render failed in painter', this.pluginIndex, this.sceneConfig && this.sceneConfig.type, e);
+                // 单个 painter 的拾取 pass 失败（空拾取 / 瓦片过渡瞬态）不应刷屏：
+                // 该 painter 本帧无命中，跳过即可，其它 painter 继续尝试。
+                console.debug('[VT pick] picking.render skipped in painter', this.pluginIndex, this.sceneConfig && this.sceneConfig.type, e);
                 continue;
             }
             if (!picking.getRenderedMeshes().length) {
@@ -1363,9 +1372,9 @@ class Painter {
                 picking.render(sceneMeshes, uniforms, true);
             } catch (e) {
                 // 单个 painter 的拾取 pass 失败不应让整个 identify 崩溃：
-                // 记录后跳过该 painter，继续尝试其它 painter。
+                // 记录后跳过该 painter，继续尝试其它 painter（空拾取/过渡瞬态属预期，降为 debug 不刷屏）。
                 renderError = e;
-                console.error('[VT pick] picking.render failed in painter', this.pluginIndex, this.sceneConfig && this.sceneConfig.type, e);
+                console.debug('[VT pick] picking.render skipped in painter', this.pluginIndex, this.sceneConfig && this.sceneConfig.type, e);
             }
             let picked = {};
             if (!renderError && picking.getRenderedMeshes().length) {

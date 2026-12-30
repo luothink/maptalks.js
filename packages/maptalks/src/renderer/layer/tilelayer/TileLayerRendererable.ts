@@ -109,11 +109,16 @@ type SharedTileImageEntry = {
 
 const sharedTileImageRequests = new Map<string, SharedTileImageEntry>();
 
-function acquireSharedTileImage(url: string, crossOrigin: string) {
+function acquireSharedTileImage(url: string, crossOrigin: string, priority?: 'high' | 'low') {
     const key = crossOrigin + '\n' + url;
     let entry = sharedTileImageRequests.get(key);
     if (!entry) {
         const img = new Image();
+        // 网络优先级提示：瓦片主机为 HTTP/1.1 时每主机仅 6 条连接，先发出的祖先垫底/过渡层级请求
+        // 会排在目标层级瓦片之前。目标层级标 high、其余标 low，让浏览器优先派发目标层级请求。
+        if (priority && 'fetchPriority' in img) {
+            img['fetchPriority'] = priority;
+        }
         entry = { img, users: 0, settled: false, promise: null };
         entry.promise = new Promise<HTMLImageElement>((resolve, reject) => {
             img.onload = () => {
@@ -2484,10 +2489,14 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                             this.onTileLoad(bitmap, tile);
                         });
                     }
-                }, this.layer.options['fetchOptions'] || {
-                    referrer: document.location.href,
-                    headers: { accept: 'image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8' }
-                });
+                }, Object.assign(
+                    // Worker 取图路径同样带上网络优先级（目标层级 high / 其余 low），透传给 fetch
+                    { priority: this._getTileFetchPriority(tile) },
+                    this.layer.options['fetchOptions'] || {
+                        referrer: document.location.href,
+                        headers: { accept: 'image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8' }
+                    })
+                );
             }
         }
 
@@ -2499,10 +2508,22 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
             return !!(loadTileImage && loadTileImage.isStandardTileImageLoader);
         }
 
+        /**
+         * 瓦片请求的网络优先级：与当前目标层级一致的瓦片为 high，其余（祖先垫底、缩放过渡中
+         * 遗留的旧层级）为 low。瓦片主机为 HTTP/1.1 时每主机仅 6 条连接，若不区分优先级，
+         * 先发出的父级垫底瓦片会占用连接，目标层级瓦片要等它们排完才到位，
+         * 表现为缩放定位结束后底图长时间停留在模糊的父级瓦片上。
+         * 不支持优先级提示的浏览器自动忽略，行为与原先一致。
+         */
+        //@internal
+        _getTileFetchPriority(tile: Tile['info']): 'high' | 'low' {
+            return isNumber(this._tileZoom) && tile && tile.z === this._tileZoom ? 'high' : 'low';
+        }
+
         //@internal
         _loadTileImageShared(tileImage: Tile['image'], tile: Tile['info']) {
             const crossOrigin = this.layer.options['crossOrigin'];
-            const shared = acquireSharedTileImage(tile.url, !isNil(crossOrigin) ? crossOrigin : '');
+            const shared = acquireSharedTileImage(tile.url, !isNil(crossOrigin) ? crossOrigin : '', this._getTileFetchPriority(tile));
             let cancelled = false;
             const release = () => {
                 if (!cancelled) {
