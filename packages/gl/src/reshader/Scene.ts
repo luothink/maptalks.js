@@ -34,23 +34,28 @@ class Scene {
     _cameraPosition?: vec3
     //@internal
     _id: number
-    sortedMeshes: { opaques?: Mesh[], transparents?: Mesh[] }
+    sortedMeshes: { opaques: Mesh[], transparents: Mesh[] }
     sortFunction?: (a: Mesh, b: Mesh) => number
-    meshes?: Mesh[]
+    // 构造函数经 clear() 必然赋值；外部统一通过 getMeshes() 读取。
+    // Always assigned in the constructor via clear(); read externally through getMeshes().
+    meshes: Mesh[]
     //@internal 用于 O(1) 判定 mesh 是否已存在，替代原 indexOf 线性扫描。
     //@internal O(1) membership set, replaces the previous O(n) indexOf linear scan in addMesh/removeMesh.
-    _meshSet?: Set<Mesh>
-    //@internal
-    _dirty: boolean
+    _meshSet: Set<Mesh>
+    //@internal 由构造函数末尾的 dirty() 赋值（TS 流分析不跨方法调用，故用 ! 明确赋值断言）。
+    //@internal Assigned by dirty() at the end of the constructor (! — TS does not track assignment across method calls).
+    _dirty!: boolean
     //@internal 缓存上一次透明的mesh排序使用的相机位置
     _lastSortCamPos?: vec3
     //@internal 标记 opaque 列表需要按 render command 重新聚类（合批）。
     //@internal Flag: the opaque list needs re-clustering by render command for draw batching.
-    _cmdSortDirty: boolean
+    _cmdSortDirty!: boolean
 
-    constructor(meshes) {
+    constructor(meshes?: Mesh | Mesh[]) {
         this._id = uid++;
-        this.sortedMeshes = {};
+        this.sortedMeshes = { opaques: [], transparents: [] };
+        this._meshSet = new Set<Mesh>();
+        this.meshes = [];
         this.setMeshes(meshes);
         this.dirty();
     }
@@ -83,9 +88,7 @@ class Scene {
         if (!mesh || (Array.isArray(mesh) && !mesh.length)) {
             return this;
         }
-        // 懒初始化 _meshSet：首次 addMesh 才分配，减少空 Scene 的内存占用。
-        // Lazy-init _meshSet only on first add to keep empty Scenes lightweight.
-        const set = this._meshSet || (this._meshSet = new Set<Mesh>());
+        const set = this._meshSet;
         // 【性能】单个 mesh 走免分配快路径。地形/瓦片图层每帧会对每个 tile 调用
         // 一次 addMesh(mesh)，原实现每次都创建 [mesh] 临时数组，形成持续的
         // GC 压力。单 mesh 分支直接操作，避免该分配。
@@ -117,11 +120,6 @@ class Scene {
             return this;
         }
         const set = this._meshSet;
-        // 没有 _meshSet 意味着从未 add 过任何 mesh，直接短路返回。
-        // Short-circuit when _meshSet was never allocated — nothing was added so nothing to remove.
-        if (!set) {
-            return this;
-        }
         // 【性能】单 mesh 免分配快路径（与 addMesh 对称）。
         // Symmetric allocation-free fast path for a single mesh (mirrors addMesh).
         if (!Array.isArray(mesh)) {
@@ -153,15 +151,16 @@ class Scene {
 
     // 以 Set 为真值源重建 meshes 数组，并置 dirty。
     // Rebuild .meshes from the Set as source of truth, then flag dirty.
-    private _rebuildMeshesAfterRemove(set: Set<Mesh>) {
+    //@internal
+    _rebuildMeshesAfterRemove(set: Set<Mesh>) {
         const filterMeshes = [];
         const srcMeshes = this.meshes;
         for (let i = 0; i < srcMeshes.length; i++) {
             const mesh = srcMeshes[i];
-            // 【§23】以 Set 为真值源重建，properties 为 null（已 dispose）的 mesh
-            // 一并剔除；不再以 properties 作为保留条件。
-            // Rebuild .meshes using the Set as source of truth; disposed meshes
-            // (properties nulled) are dropped as well.
+            // 这里只按 Set 成员关系保留 mesh，不再额外检查 properties；已 dispose 的 mesh
+            // 由 removeMesh 从 Set 删除，尚未移除的无效 mesh 则由 sortMeshes 的 isValid 检查兜底。
+            // Membership in the Set is the only retention condition here; sortMeshes filters
+            // any invalid mesh that has not been explicitly removed.
             if (mesh && set.has(mesh)) {
                 filterMeshes.push(mesh);
             }
@@ -171,17 +170,13 @@ class Scene {
     }
 
     getMeshes() {
-        return this.meshes || [];
+        return this.meshes;
     }
 
 
     clear() {
         this.meshes = [];
-        if (this._meshSet) {
-            this._meshSet.clear();
-        } else {
-            this._meshSet = new Set<Mesh>();
-        }
+        this._meshSet.clear();
         this.sortedMeshes.opaques = [];
         this.sortedMeshes.transparents = [];
         // 清空相机位置缓存，下次 sortMeshes 必定重排。
@@ -205,7 +200,7 @@ class Scene {
 
         let transparents = this.sortedMeshes.transparents;
         if (this._dirty) {
-            const opaques = this.sortedMeshes.opaques = [];
+            const opaques: Mesh[] = this.sortedMeshes.opaques = [];
             transparents = this.sortedMeshes.transparents = [];
             for (let i = 0, l = meshes.length; i < l; i++) {
                 const mesh = meshes[i];
@@ -346,7 +341,7 @@ class Scene {
         }
     }
 
-    getSortedMeshes(device?: any): { opaques?: Mesh[], transparents?: Mesh[] } {
+    getSortedMeshes(device?: any): { opaques: Mesh[], transparents: Mesh[] } {
         if (this._dirty) {
             this.sortMeshes();
         }
@@ -357,7 +352,9 @@ class Scene {
             this._sortOpaquesByCommand(this.sortedMeshes.opaques, device);
             this._cmdSortDirty = false;
         }
-        return this.sortedMeshes || {};
+        // sortedMeshes 在构造函数中必然初始化，无需 || {} 兜底。
+        // sortedMeshes is always initialized in the constructor; no || {} fallback needed.
+        return this.sortedMeshes;
     }
 
 }

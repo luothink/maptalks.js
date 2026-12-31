@@ -2,6 +2,7 @@ import easing from 'animation-easings';
 import { createFilter } from '@maptalks/feature-filter';
 import VectorTilePlugin from '@maptalks/vt-plugin';
 import Color from 'color';
+import * as maptalks from 'maptalks';
 import { getTileMercatorParams } from 'maptalks';
 
 // globe：瓦片级 mercator 归一化参数的临时缓冲（per-mesh getter 复用）
@@ -75,6 +76,11 @@ function createPainterPlugin(type, Painter) {
             if (!painter) {
                 const pluginIndex = context.pluginIndex;
                 painter = this.painter = new Painter(regl, layer, symbol, sceneConfig, pluginIndex, dataConfig);
+                // 共享 plugin（同签名规则合并）：Painter 的 symbolDef 是与 __ruleIndices 同序的紧凑数组；
+                // createMeshes 按 context.pluginIndex 找到成员槽位，重写 packer 恒为 0 的 symbolIndex。
+                if (this.__ruleIndices) {
+                    painter.__ruleIndices = this.__ruleIndices;
+                }
             }
             if (!this._meshCache) {
                 this._meshCache = {};
@@ -95,10 +101,13 @@ function createPainterPlugin(type, Painter) {
             // 高程不随帧变化，不需要每帧 clear + 全量 addMesh。此前白模图层 awareOfTerrain=true
             // 让所有帧都走进地形分支，mesh 跨帧保留的优化实际从未生效。
             const isTerrainVector = !!(painter.isTerrainVector && painter.isTerrainVector() && context && context.isRenderingTerrain);
+            // 【排障开关】vtKeepMeshesAcrossFrames === false 时回到「每帧 scene.clear() + 全量重建」
+            // 的旧行为（与官方 bundle 一致）。用于二分定位 mesh 跨帧保留引发的渲染异常。
+            const keepMeshes = maptalks.GlobalConfig.vtKeepMeshesAcrossFrames !== false;
             this._hasAnimation = hasAnimation;
             this._frameIndex = (this._frameIndex || 0) + 1;
-            if (isTerrainVector) {
-                //地形矢量时，维持每帧重建 mesh 的旧行为
+            if (isTerrainVector || !keepMeshes) {
+                // 地形矢量或显式关闭跨帧保留时，维持每帧重建 mesh 的旧行为。
                 painter.startFrame(context);
                 this._frameCache = {};
                 this._paintedKeys = null;
@@ -824,10 +833,14 @@ function createPainterPlugin(type, Painter) {
 
         _getMeshKey: function (context) {
             const tileInfo = context.tileInfo;
-            // const pluginIndex = context.pluginIndex;
             const meshKey = tileInfo.meshKey;
             if (!meshKey) {
                 tileInfo.meshKey = meshUID++;
+            }
+            // 共享 plugin（同签名规则合并）：mesh 缓存键必须区分规则，否则同一瓦片下
+            // 不同规则的 mesh 互相覆盖（后到的 createTile 把前一规则的 mesh 当旧 mesh dispose）
+            if (this.__ruleIndices) {
+                return tileInfo.meshKey + '#' + context.pluginIndex;
             }
             return tileInfo.meshKey;
         },
@@ -895,15 +908,18 @@ function createPainterPlugin(type, Painter) {
             const painter = this.painter;
             const name = this.style.name;
             const pluginIndex = this.renderIndex;
+            // 共享 plugin（同签名规则合并）：一条高亮的 plugin 过滤命中任一成员规则索引即生效
+            const ruleIndices = this.__ruleIndices;
+            const matchRule = (v) => v === pluginIndex || (ruleIndices ? ruleIndices.indexOf(v) >= 0 : false);
             if (highlights) {
                 const excludes = [];
                 highlights.forEach((value, key) => {
                     if (value.plugin !== undefined && value.plugin !== null) {
                         if (Array.isArray(value.plugin)) {
-                            if (value.plugin.length && value.plugin.indexOf(name) < 0 && value.plugin.indexOf(pluginIndex) < 0) {
+                            if (value.plugin.length && value.plugin.indexOf(name) < 0 && !value.plugin.some(matchRule)) {
                                 excludes.push(key)
                             }
-                        } else if (value.plugin !== name && value.plugin !== pluginIndex) {
+                        } else if (value.plugin !== name && !matchRule(value.plugin)) {
                             excludes.push(key)
                         }
                     }

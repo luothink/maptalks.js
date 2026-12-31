@@ -55,6 +55,8 @@ export default class Mesh {
     _bakDefines?: ShaderDefines
     //@internal
     _commandKey?: string
+    //@internal 上次计算 commandKey 时的 geometry.version（用于检测 attribute 布局变化）
+    _geometryVersion?: number
     //@internal
     _materialKeys?: string
     //@internal
@@ -377,8 +379,17 @@ export default class Mesh {
         if (!this._geometry) {
             return 'mesh-disposed';
         }
-        if (!this._commandKey || (this._material && this._materialKeys !== this._material.getUniformKeys())) {
-            //TODO geometry的data变动也可能会改变commandKey，但鉴于geometry一般不会发生变化，暂时不管
+        // regl 路径下 Geometry.getCommandKey() 恒返回 ''，attribute 布局不参与 command key；
+        // 而 VT 管线会在 mesh 存活期间动态增删属性（fn_type_util.prepareAttr 在 zoom 变化 /
+        // symbol 更新时 deleteData('aColor')、新增 aLinePattern 等）。若 commandKey 不随布局失效，
+        // Scene._sortOpaquesByCommand 会把 attribute 布局不同的 mesh 聚成同一批，
+        // MeshShader.draw 按批内首个 mesh 的 activeAttributes 绑定其余 mesh 的顶点 → 顶点读到
+        // 错位属性，表现为管线被画成等间距的平行线束（"梳齿"）。
+        // 这里在 geometry.version 变化时重算「布局签名」（属性名 + dimension/stride）并纳入 key：
+        // 同布局复用同一 command（不每帧新建），布局变化才视为新 command。
+        const geometryVersion = this.geometry.version;
+        if (!this._commandKey || this._geometryVersion !== geometryVersion ||
+            (this._material && this._materialKeys !== this._material.getUniformKeys())) {
             let dKey = this.geometry.getCommandKey(device) + '_' + this._getDefinesKey();
             const elementType = isNumber(this.getElements()) ? 'count' : 'elements';
             dKey += '_' + elementType;
@@ -386,7 +397,19 @@ export default class Mesh {
             if (this._material) {
                 dKey += '_' + +(!!this._material.doubleSided);
             }
+            const gdata = this.geometry.data;
+            if (gdata) {
+                const names = [];
+                for (const p in gdata) {
+                    const attr = gdata[p];
+                    if (attr) {
+                        names.push(p + ':' + (attr.dimension === undefined ? '' : attr.dimension) + '/' + (attr.stride === undefined ? '' : attr.stride));
+                    }
+                }
+                dKey += '_a[' + names.sort().join(',') + ']';
+            }
             this._commandKey = dKey;
+            this._geometryVersion = geometryVersion;
             if (this._material) {
                 this._materialKeys = this._material.getUniformKeys();
             }

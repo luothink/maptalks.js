@@ -182,6 +182,24 @@ class LinePainter extends BasicPainter {
         //     const ndc = [glPos[0] / glPos[3], glPos[1] / glPos[3], glPos[2] / glPos[3]];
         //     console.log(vector, tilePos, glPos, ndc);
         // }
+        // 以 geometry 中的实际 aExtrude 布局为准推导分量数，供 HAS_EXTRUDE_3 对齐 shader 声明；
+        // 优先读 attribute dimension，缺失时再用原始数组长度和顶点数反推。
+        let extrudeDim = 0;
+        {
+            const extrudeData = geometry.data && geometry.data.aExtrude;
+            if (extrudeData) {
+                if (extrudeData.dimension !== undefined) {
+                    extrudeDim = extrudeData.dimension;
+                } else {
+                    const raw = ArrayBuffer.isView(extrudeData) ? extrudeData
+                        : (extrudeData.data && ArrayBuffer.isView(extrudeData.data) ? extrudeData.data : null);
+                    const vertexCount = geometry._vertexCount || (geometry.getVertexCount && geometry.getVertexCount());
+                    if (raw && vertexCount) {
+                        extrudeDim = raw.length / vertexCount;
+                    }
+                }
+            }
+        }
 
         if (ref === undefined) {
             geometry.generateBuffers(this.regl);
@@ -201,6 +219,9 @@ class LinePainter extends BasicPainter {
         }
         mesh.properties.symbolIndex = symbolIndex;
         this._prepareDashDefines(mesh, defines);
+        if (extrudeDim >= 3 && !defines['HAS_PATTERN'] && !defines['HAS_DASHARRAY']) {
+            defines['HAS_EXTRUDE_3'] = 1;
+        }
         if (geometry.data.aColor) {
             defines['HAS_COLOR'] = 1;
         }

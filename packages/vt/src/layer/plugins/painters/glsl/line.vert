@@ -19,6 +19,8 @@
 #define EXTRUDE_SCALE 63.0
 #define EXTRUDE_MOD 64.0
 #define MAX_LINE_DISTANCE 65535.0
+// 亚像素稀释（dilute）的挤出量放大倍数上限，防止近似零宽度顶点被推出屏幕形成平行长线束
+#define DILUTE_MAX_SCALE 8.0
 
 #ifdef PICKING_MODE
     #include <gl2_vert>
@@ -31,7 +33,11 @@
     attribute vec3 aPosition;
 #endif
 
-#if defined(HAS_PATTERN) || defined(HAS_DASHARRAY)
+// aExtrude 的分量数由 packer 决定（LinePack.getFormat：iconAtlas || hasDasharray → 3）。
+// HAS_EXTRUDE_3 由 LinePainter.createMesh 按 geometry 实际的 aExtrude 分量数设置，
+// 只影响这里的声明，不启用 pattern/dasharray 的任何逻辑 —— 保证 shader 声明与
+// buffer 布局一致，避免 stride 错位（表现为管线被画成多条等间距平行线）。
+#if defined(HAS_PATTERN) || defined(HAS_DASHARRAY) || defined(HAS_EXTRUDE_3)
     attribute vec3 aExtrude;
 #else
     attribute vec2 aExtrude;
@@ -185,7 +191,11 @@ void main() {
     // 由矩阵线性：groundVertex.w = vertex.w - position.z * (PVM)[2].w（第三列的 w 分量），
     // 每顶点省掉一次完整 mat4×vec4（原实现为算 depthRatio 多乘一次）。
     // positionMatrix 是纯 z 轴平移（altitudeOffset），不改变第三列，故可直接取 projViewModelMatrix 的第三列。
-    float depthRatio = vertex.w / (vertex.w - position.z * projViewModelMatrix[2].w);
+    // 【保护】分母接近 0（高程极大的顶点在高 pitch 下 vertex.w ≈ position.z * PVM[2].w）会让
+    // depthRatio 爆炸，挤出量被推到极远，表现为管线沿 extrude 方向拉出平行长线束（梳齿）。
+    // depthRatio 的物理范围是 (0, 1]（有高程顶点比地面顶点更靠近相机），钳位到该范围。
+    float groundW = vertex.w - position.z * projViewModelMatrix[2].w;
+    float depthRatio = groundW > 1e-6 ? clamp(vertex.w / groundW, 0.0, 1.0) : 1.0;
     // 无高程瓦片（aAltitude 全 0）depthRatio 恒为 1，上述计算自然成立，无需额外分支。
 
     #ifdef HAS_STROKE_WIDTH
@@ -258,7 +268,10 @@ void main() {
         if (myLineWidth >= 1.0 && maxExtrudePx > 0.0001 && maxExtrudePx < minPixel) {
             // 已远离视口的线不再放大挤出量（避免拉伸出屏幕外的巨大三角形），由透明度淡出
             float isOut = max(abs(gl_Position.x), abs(gl_Position.y)) / gl_Position.w;
-            diluteScale = mix(maxExtrudePx / minPixel, 1.0, smoothstep(2.5, 4.5, isOut));
+            // 【保护】放大倍数上限 DILUTE_MAX_SCALE：maxExtrudePx 趋近 0 时（远处/近似零宽度）
+            // 原式会把挤出量放大上千倍，把顶点沿 extrude 方向推出屏幕，形成沿同一方向的
+            // 平行长线束（梳齿）。只放大到「最小可见宽度」的合理范围，更细的交给透明度淡出。
+            diluteScale = clamp(mix(maxExtrudePx / minPixel, 1.0, smoothstep(2.5, 4.5, isOut)), 1.0 / DILUTE_MAX_SCALE, 1.0);
             vec4 projectedExtrude = gl_Position - vertex;
             projectedExtrude.xy /= diluteScale;
             gl_Position = vertex + projectedExtrude;

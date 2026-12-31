@@ -120,12 +120,40 @@ function toPx(v, fallback) {
     return fallback;
 }
 
-const level0Filter = mesh => {
-    return mesh.properties.level === 0;
+// level 只负责 current/background 的初步分组，最终还要用 renderer 记录的本帧瓦片集合复核；
+// stale 注入、地形蒙皮等路径可能复用旧 level，不能只凭 level 决定瓦片归属。
+const currentTileFilter = function (mesh) {
+    if (!mesh || !mesh.properties || mesh.properties.level !== 0) {
+        return false;
+    }
+    const painter = this;
+    const renderer = painter.layer && painter.layer.getRenderer && painter.layer.getRenderer();
+    if (!renderer || !renderer.isForeground) {
+        return true;
+    }
+    return renderer.isForeground(mesh);
 };
 
-const levelNFilter = mesh => {
-    return mesh.properties.level > 0;
+const backgroundTileFilter = function (mesh) {
+    if (!mesh || !mesh.properties || mesh.properties.level <= 0) {
+        return false;
+    }
+    const painter = this;
+    const renderer = painter.layer && painter.layer.getRenderer && painter.layer.getRenderer();
+    if (!renderer || !renderer.isBackTile) {
+        return true;
+    }
+    const tile = mesh.properties.tile;
+    if (!(tile && renderer.isBackTile(tile.id))) {
+        return false;
+    }
+
+    // 与 TileLayerRendererable 的快照过滤一致：VT 缩小时不把高 zoom 子瓦片作为背景，
+    // 防止已经离开目标层级的旧要素以半透明副本继续残留。
+    if (painter.layer && painter.layer.isVectorTileLayer && isNumber(tile.z) && isNumber(renderer._tileZoom) && tile.z > renderer._tileZoom) {
+        return false;
+    }
+    return true;
 };
 
 class Painter {
@@ -167,8 +195,8 @@ class Painter {
         this.pluginIndex = pluginIndex;
         this.scene = new reshader.Scene();
         this.pickingFBO = layer.getRenderer().pickingFBO;
-        this.level0Filter = level0Filter;
-        this.levelNFilter = levelNFilter;
+        this.level0Filter = currentTileFilter.bind(this);
+        this.levelNFilter = backgroundTileFilter.bind(this);
         this.loginTextureCache();
         this.symbolDef = Array.isArray(symbol) ? symbol.map(s => copyJSON(s)) : [copyJSON(symbol)];
         // 内置 MapLibre expression 解析：将 style 中的 MapLibre expression 数组
@@ -464,6 +492,23 @@ class Painter {
             return null;
         }
         const awareOfTerrain = this.layer.options.awareOfTerrain;
+        // 共享 plugin（同签名规则合并，见 VectorTileLayerRenderer._mergeSameSignaturePlugins）：
+        // symbolDef 是按 __ruleIndices 排列的「紧凑数组」，而 worker packer 写入 glData.symbolIndex
+        // 恒为 { index: 0 }。若不重写，同组所有成员规则的 mesh 都按 symbolDef[0]（首条规则）取
+        // symbol / fnTypeConfig / material uniform——线宽、颜色、虚线、材质 uniform 全部串用首条规则，
+        // 表现为多类管线以同样式叠画（重影 / 错色）。这里按 context.pluginIndex（规则索引）映射为
+        // 该规则在紧凑数组中的位置，并同步 geometry.properties（IconPainter/TextPainter 从此处读取）。
+        const ruleSlot = this.__ruleIndices && context ? this.__ruleIndices.indexOf(context.pluginIndex) : -1;
+        if (ruleSlot >= 0) {
+            for (let i = 0; i < geometries.length; i++) {
+                const geo = geometries[i];
+                if (!geo) continue;
+                if (geo.symbolIndex) geo.symbolIndex.index = ruleSlot;
+                if (geo.geometry && geo.geometry.properties && geo.geometry.properties.symbolIndex) {
+                    geo.geometry.properties.symbolIndex.index = ruleSlot;
+                }
+            }
+        }
         const meshes = [];
         for (let i = 0; i < geometries.length; i++) {
             if (!geometries[i]) {
@@ -776,7 +821,10 @@ class Painter {
             // layerOpacity（透明度来自 renderer._tileFadeOpacity，瓦片级 smoothstep），
             // 完全不透明分组先绘制、淡入分组按透明度升序，分组量化到 1/16
             // 步长以限制 draw call 数量。无淡入瓦片时保持单次渲染调用不变。
-            const fadeGroups = this._getCurrentTileFadeGroups(meshes);
+            // 【排障开关】vtTileFadeGrouping === false 时跳过分组，整体单次绘制，
+            // 用于二分定位「同一批 mesh 被多组重复绘制」造成的残影。
+            const fadeGroups = maptalks.GlobalConfig.vtTileFadeGrouping !== false
+                ? this._getCurrentTileFadeGroups(meshes) : null;
             if (fadeGroups) {
                 for (let i = 0; i < fadeGroups.length; i++) {
                     this._bgOpacityFactor = fadeGroups[i].opacity;

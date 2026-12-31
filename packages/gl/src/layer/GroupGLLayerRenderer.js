@@ -274,6 +274,9 @@ class GroupGLLayerRenderer extends CanvasCompatible(LayerAbstractRenderer) {
         if (hasRenderTarget) {
             // reset renderTarget before drawing ground and child layers
             this._drawContext.renderTarget = this._getFramebufferTarget();
+            // 离屏目标跨帧复用；在绘制天空、ground 和子层前统一重置 color/depth/stencil，
+            // 避免上一帧的颜色、深度或模板状态泄漏到当前帧。
+            this._clearFramebuffers(true);
         }
         // globe 投影下跳过环境背景（skybox quad）：它用 mercator 平面相机的
         // projMatrix·viewMatrix 投影全屏背景，而 globe 的图层走球面相机链，两者不匹配，

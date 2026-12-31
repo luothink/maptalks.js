@@ -258,6 +258,7 @@ export default class FBORayPicking {
             delete this._extraCommandProps.stencil;
         }
         this._currentMeshes = [];
+        this._meshIds = new WeakMap();
         this._init();
     }
 
@@ -266,6 +267,17 @@ export default class FBORayPicking {
         if (this._uniforms) {
             uniforms.push(...this._uniforms);
         }
+        // meshId 仅供拾取 pass 使用：通过当前 draw props 的 meshObject 从私有 WeakMap 读取，
+        // 不再用 mesh.setUniform 修改正常渲染共享的 uniforms/_realUniforms，WeakMap 也不会延长 mesh 生命周期。
+        uniforms.push({
+            name: 'fbo_picking_meshId',
+            type: 'function',
+            fn: (context, props) => {
+                const mesh = props && props.meshObject;
+                const meshId = mesh && this._meshIds.get(mesh);
+                return meshId === undefined ? 0 : meshId;
+            }
+        });
         const defines = {
             'ENABLE_PICKING' : 1,
             'HAS_PICKING_ID' : 1
@@ -358,12 +370,11 @@ export default class FBORayPicking {
             this.clear();
         }
         this._currentShader = shader;
+        // meshId 与 _currentMeshes 的索引一一对应，供 _packData 反查命中 mesh；本批次只写私有映射表。
         meshes.forEach((m, idx) => {
-            m.setUniform('fbo_picking_meshId', idx + this._currentMeshes.length);
+            this._meshIds.set(m, idx + this._currentMeshes.length);
+            this._currentMeshes.push(m);
         });
-        for (let i = 0; i < meshes.length; i++) {
-            this._currentMeshes.push(meshes[i]);
-        }
         this._renderer.render(shader, uniforms, this._scene, fbo);
         return this;
     }
@@ -578,6 +589,7 @@ export default class FBORayPicking {
             this._clearFbo(this._fbo);
         }
         this._currentMeshes = [];
+        this._meshIds = new WeakMap();
         delete this._currentShader;
         return this;
     }

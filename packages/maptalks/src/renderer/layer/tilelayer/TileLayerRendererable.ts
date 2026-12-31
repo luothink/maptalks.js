@@ -551,6 +551,7 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
              */
             layer._spatialRef = layer.getSpatialReference();
             const terrainTileMode = layer._isPyramidMode() && layer.options['terrainTileMode'];
+            const isVectorTileLayer = !!(layer as any).isVectorTileLayer;
             const panCoverageRisk = false;
             let tileGrids = layer.getTiles();
             this._frameTileGrids = tileGrids;
@@ -885,6 +886,9 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
 
                     if (terrainTileMode) continue;
                     if (isParentTile) continue;
+                    // VT 由 VectorTileLayerRenderer/Painter 自己维护 current/background 集合并分组淡入淡出，
+                    // 不再走下方栅格瓦片的 childTiles/crossfade 保活逻辑，避免同一瓦片被重复纳入两种绘制路径。
+                    if (isVectorTileLayer) continue;
                     // 【缩小方向反向 crossfade·子瓦片保活】淡出期间保留
                     // 子瓦片，避免反向淡出会话被掐断。
                     // 旧逻辑只为"仍在加载"的本级瓦片找子级；新层级瓦片加载完成的瞬间
@@ -1629,15 +1633,19 @@ const TileLayerRenderable = function <T extends MixinConstructor>(Base: T) {
                         if (!staleTile || currentTileIds.has(staleTile.id)) {
                             continue;
                         }
-                        // P0 修复：VT 缩小场景 zoom 差距过滤。目标 zoom 与旧瓦片 z 差距
-                        // >= VT_STALE_ZOOM_GAP_MAX（如 z16 -> z12，服务 z<=14 无数据）时，
-                        // 旧瓦片放大作背景只会造成"旧要素暂留"，且该层级无数据不存在
-                        // "出图后消失"风险，直接跳过不注入。
+                        // VT 背景快照过滤：层级差达到 VT_STALE_ZOOM_GAP_MAX 时，旧瓦片放大作背景
+                        // 只会造成"旧要素暂留"，直接跳过。缩小时（staleZ > targetZoom）无论层级差
+                        // 大小都不注入高 zoom 子瓦片，避免旧高层级要素继续残留；放大时仍允许
+                        // 小层级差的父级瓦片临时垫底。
                         if (vectorZoomCoverageRisk && staleTile.info) {
                             const staleZ = staleTile.info.z;
-                            if (isNumber(staleZ) && isNumber(targetZoom) &&
-                                Math.abs(staleZ - targetZoom) >= VT_STALE_ZOOM_GAP_MAX) {
-                                continue;
+                            if (isNumber(staleZ) && isNumber(targetZoom)) {
+                                if (Math.abs(staleZ - targetZoom) >= VT_STALE_ZOOM_GAP_MAX) {
+                                    continue;
+                                }
+                                if (staleZ > targetZoom) {
+                                    continue;
+                                }
                             }
                         }
                         // §24 栅格/注记层：zoom 快照 stale 瓦片（真机基线为 z12）

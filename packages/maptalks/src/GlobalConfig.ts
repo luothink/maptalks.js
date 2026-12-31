@@ -1150,6 +1150,18 @@ const GlobalConfig = {
     vtPrefetchBeforeWorkerReady: true,
 
     /**
+     * §52 VT 同签名样式规则共享 plugin（默认 true）。
+     * renderPlugin 的 type + dataConfig + sceneConfig 完全相同的样式规则共用一个
+     * painter 实例：原本每条规则各建一个 painter、每帧各做一次整场景 draw
+     * （N 规则 × M 瓦片 = N×M 次 regl command），合并后同签名规则只 draw 一次
+     * （regl 内部按 mesh 批处理）。管网图层 38 条规则 / 18 条活跃，交互帧 draw 提交可降一半以上。
+     * 各成员 symbol 按规则顺序组成紧凑数组，创建 mesh 时恢复各自的 symbolIndex；
+     * lineColor/lineWidth 等逐要素样式仍由 mesh 自己的属性和 uniform 决定。
+     * ===false 回退每条规则独立 painter 的旧行为。
+     */
+    vtMergeSameSignaturePlugins: true,
+
+    /**
      * §31 Worker 预创建开关（默认 true）。平台入口调用 maptalks.preloadWorkers
      * ('@maptalks/vt') 时提前完成 worker 池创建、blob 编译与 adapter 注入，
      * 与主线程首屏 boot 重叠（幂等，重复调用无害）；===false 时 preloadWorkers

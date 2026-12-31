@@ -62,6 +62,29 @@ function countKeys(obj) {
     }
     return count;
 }
+
+/**
+ * 键序无关的稳定 JSON 序列化（用于 plugin 签名：同一配置对象不同键序应视为相同签名）。
+ * 仅处理 plain object / array / 原始值；undefined 与函数被忽略（配置对象中不应出现）。
+ */
+function stableStringify(value) {
+    if (value === null || typeof value !== 'object') {
+        return JSON.stringify(value);
+    }
+    if (Array.isArray(value)) {
+        return '[' + value.map(stableStringify).join(',') + ']';
+    }
+    const keys = Object.keys(value).sort();
+    const parts = [];
+    for (let i = 0; i < keys.length; i++) {
+        const v = value[keys[i]];
+        if (v === undefined || typeof v === 'function') {
+            continue;
+        }
+        parts.push(JSON.stringify(keys[i]) + ':' + stableStringify(v));
+    }
+    return '{' + parts.join(',') + '}';
+}
 // 是否存在任一自有键（早退）：替代 countKeys===0 的"全量计数再比较"——
 // 判断"有没有瓦片"只需命中第一个键即可返回，无需遍历整张表。
 // Whether any own key exists (early return): replaces countKeys===0 style "count all
@@ -545,7 +568,23 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
         // const symbol = styles[idx].symbol;
         const plugin = plugins[idx];
         plugin.style = styles[idx];
-        const needRefresh = plugin.updateSymbol(symbol, styles[idx].symbol);
+        // 共享 plugin（同签名规则合并）：painter.symbolDef 为紧凑数组（顺序同 __ruleIndices），
+        // 单规则 symbol 更新需放到该规则在数组中的位置——构造等长数组，仅该位置有值。
+        // painter.updateSymbol 对数组按 index 逐项 _updateChildSymbol，其它位置自动跳过。
+        let needRefresh;
+        if (plugin.__ruleIndices) {
+            const slot = plugin.__ruleIndices.indexOf(idx);
+            if (slot < 0) {
+                return false;
+            }
+            const arr = [];
+            arr[slot] = symbol;
+            const allArr = [];
+            allArr[slot] = styles[idx].symbol;
+            needRefresh = plugin.updateSymbol(arr, allArr);
+        } else {
+            needRefresh = plugin.updateSymbol(symbol, styles[idx].symbol);
+        }
         if (!needRefresh && needRefreshStyle(symbol)) {
             this.setStyle();
         }
@@ -1202,6 +1241,12 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
         if (this._parsingTile && this._parsingTile.startTime &&
             timeStart - this._parsingTile.startTime > PARSING_TILE_TIMEOUT_MS) {
             this._finalizeTimedOutParsingTile();
+        }
+        // 【分片】先消化上一帧未完成的瓦片几何构建（按 plugin 分片），与解析共用本帧时间预算。
+        // 未完成时 setToRedraw 保证地图静止时也能逐帧收敛。
+        const slicesPending = this._drainTileSliceQueue(timeStart, timeBudget);
+        if (slicesPending) {
+            this.setToRedraw();
         }
         // 优先恢复上一帧未完成的解析分片。解析入口 _parseMVTData 现为两阶段分片：
         //  阶段一（slot）：data.data（原生几何）/ data.featureData（插件）各 slot 的
@@ -2145,7 +2190,11 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
                 // tileData.cache 存在说明 _createOneTile 已在
                 // partial 阶段执行过，需要补建点插件 cache。
                 if (!tileData || !tileInfo || !tileData.cache) continue;
-                this._createOneTile(tileInfo, tileData);
+                // 分片续算（与 onTileLoad 同一队列），避免补建点插件时单瓦片阻塞
+                const nextIdx = this._createOneTile(tileInfo, tileData, 0, this._getParseTimeBudget());
+                if (nextIdx >= 0) {
+                    (this._tileSliceQueue || (this._tileSliceQueue = [])).push({ tileInfo, tileData, next: nextIdx });
+                }
             }
         }
         if (wasMerged) {
@@ -2508,7 +2557,24 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
             if (!visible) {
                 continue;
             }
-            const symbol = useDefault ? plugin.defaultSymbol : plugin.style && plugin.style.symbol;
+            // 共享 plugin（同签名规则合并，见 _mergeSameSignaturePlugins）：symbol 为「紧凑数组」——
+            // 只含成员规则的 symbol，顺序与 plugin.__ruleIndices 一致（无空洞，painter 遍历 symbolDef 安全）；
+            // createMeshes 时按 __ruleIndices 把规则索引映射为数组位置写 symbolIndex。
+            // 同一共享 plugin 虽在本循环中出现多次，但只在组内最后位置真正 startFrame，并接收完整紧凑数组。
+            let symbol;
+            if (useDefault) {
+                symbol = plugin.defaultSymbol;
+            } else if (plugin.__ruleIndices && plugin.style) {
+                const allStyles = this.layer._getComputedStyle();
+                const styles0 = this.layer._getTargetStyle(0, allStyles);
+                symbol = [];
+                for (let r = 0; r < plugin.__ruleIndices.length; r++) {
+                    const s = styles0 && styles0[plugin.__ruleIndices[r]];
+                    symbol.push(s ? s.symbol : null);
+                }
+            } else {
+                symbol = plugin.style && plugin.style.symbol;
+            }
             const sceneConfig = plugin.config ? plugin.config.sceneConfig : null;
             const dataConfig = plugin.config ? plugin.config.dataConfig : null;
 
@@ -2536,6 +2602,11 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
             // if (parentContext) {
             //     extend(context, parentContext);
             // }
+            // 共享 plugin（同签名规则合并）只在组内最后位置 startFrame，renderIndex 取组内最大 idx，
+            // 与后续 endFrame 的去重位置保持一致；symbol 使用成员规则的紧凑数组。
+            if (plugin.__ruleIndices && plugin.__ruleIndices[plugin.__ruleIndices.length - 1] !== idx) {
+                continue;
+            }
             plugin.startFrame(renderContext);
         }
     }
@@ -2584,11 +2655,15 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
                 (!isInteracting || isZooming || isRotating || hasMeshChanges));
 
         // maptalks/issues#202, finalRender后不再更新collision，以免后处理（如bloom）阶段继续更新collision造成bug
+        // 共享 plugin（同签名规则合并）去重：prepareRender/updateCollision 每帧每 painter 只需一次，
+        // 重复 updateCollision 会把同一 mesh 的碰撞箱重复插入索引，造成误判遮挡。
+        // 与 draw 循环一致：只在组内最后一次出现时处理。
+        const isLastOfGroup = (plugin, i) => !plugin || !plugin.__ruleIndices || plugin.__ruleIndices[plugin.__ruleIndices.length - 1] === i;
         if (this.layer.options.collision && !parentContext.isPostProcess && needUpdateCollision) {
             //按照plugin顺序更新collision索引
             for (let i = 0, len = plugins.length; i < len; i++) {
                 const plugin = plugins[i];
-
+                if (!isLastOfGroup(plugin, i)) continue;
                 if (!this._isVisible(plugin) || !plugin.hasMesh()) {
                     continue;
                 }
@@ -2605,7 +2680,7 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
         } else {
             for (let i = 0, len = plugins.length; i < len; i++) {
                 const plugin = plugins[i];
-
+                if (!isLastOfGroup(plugin, i)) continue;
                 if (!this._isVisible(plugin) || !plugin.hasMesh()) {
                     continue;
                 }
@@ -2652,9 +2727,16 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
         // 因此 stencil 方案（isUniqueStencilRefPerTile 相同）一致的 painter 可以复用同一次 stencil 渲染，
         // 避免每个 plugin 都重复 clear + 绘制一遍 stencil，显著减少 draw call 与状态切换。
         let stencilState = -1; // -1: 尚未绘制；0: level-ref 方案；1: unique-ref 方案
+        // 共享 plugin（同签名规则合并）在 plugins[] 中出现多次，但 painter 的 mesh 是全部成员规则的并集，
+        // 每帧只需 endFrame 一次，否则同一批 mesh 会重复绘制 N 遍（N = 组内规则数）。
+        // 统一在组内最后规则的位置绘制；若其他类型 plugin 插在成员规则之间，它与这些成员的相对
+        // 绘制顺序可能不同于未合并模式，因此签名合并只适用于允许共用一次绘制批次的规则。
         for (let i = 0, len = plugins.length; i < len; i++) {
             const plugin = plugins[i];
             const idx = i;
+            if (plugin && plugin.__ruleIndices && plugin.__ruleIndices[plugin.__ruleIndices.length - 1] !== idx) {
+                continue;
+            }
             const hasMesh = this._isVisitable(plugin);
             if (!hasMesh) {
                 continue;
@@ -2887,11 +2969,23 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
         for (let i = 0; i < tiles.length; i++) {
             this._vtCurrentTiles[tiles[i].info.id] = 1;
         }
+        // 【残影修复】背景集合必须与当前集合互斥：stale 注入等路径会把与当前层级
+        // 相同的旧瓦片放进 childTiles，若其 id 也在 tiles 中，则同一瓦片会被同时登记为
+        // current 与 background —— getTileLevelValue 按背景算出非 0 level，painter 的
+        // current 阶段（isForeground）与 background 阶段（isBackTile）各自绘制一遍，
+        // 第二遍带背景透明度且无 stencil 保护，表现为整层低透明度的微偏移副本（残影）。
+        // 这里以 current 为准：已在 current 中的瓦片不再登记进背景集合。
         for (let i = 0; i < childTiles.length; i++) {
-            this._vtBgTiles[childTiles[i].info.id] = 1;
+            const id = childTiles[i].info.id;
+            if (!this._vtCurrentTiles[id]) {
+                this._vtBgTiles[id] = 1;
+            }
         }
         for (let i = 0; i < parentTiles.length; i++) {
-            this._vtBgTiles[parentTiles[i].info.id] = 1;
+            const id = parentTiles[i].info.id;
+            if (!this._vtCurrentTiles[id]) {
+                this._vtBgTiles[id] = 1;
+            }
         }
         this._stencilTiles = context;
     }
@@ -2998,10 +3092,18 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
         const filter = plugin => {
             return terrainSkinFilter(plugin) && this.layer.options.awareOfTerrain;
         }
+        // 【残影修复】蒙皮路径不经过 onDrawTileStart，_vtCurrentTiles / _vtBgTiles 会停留在
+        // 上一帧普通渲染的集合上；painter 的 current/background 过滤器按「本帧归属」判定，
+        // 这里必须按蒙皮帧重置，否则蒙皮瓦片的 mesh 会被当成非本帧瓦片被过滤掉（整块丢失）。
+        this._vtCurrentTiles = {};
+        this._vtBgTiles = {};
         for (let i = 0; i < skinImages.length; i++) {
             this._startFrame(timestamp, filter);
             const skinImage = skinImages[i];
             const texture = skinImage.texture;
+            if (skinImage.tile && skinImage.tile.info) {
+                this._vtCurrentTiles[skinImage.tile.info.id] = 1;
+            }
             this._parentContext = {
                 tile: skinImage.tile,
                 terrainMaskFBO: skinImage.terrainMaskFBO,
@@ -3031,10 +3133,15 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
         const plugins = this._getAllPlugins();
         const cameraPosition = this.getMap().cameraPosition;
         const timestamp = this._currentTimestamp || 0;
+        // 共享 plugin（同签名规则合并）去重：同一 painter 每帧只 prepare/collision/endFrame 一次，
+        // 与 _endFrame 一致，统一在组内最后规则的位置执行，避免重复插入碰撞箱或重复绘制 mesh。
+        const lastIdxOf = (plugin) => plugin && plugin.__ruleIndices ? plugin.__ruleIndices[plugin.__ruleIndices.length - 1] : -1;
+        const isLastOfGroup = (plugin, i) => lastIdxOf(plugin) < 0 || lastIdxOf(plugin) === i;
 
         if (this.layer.options.collision) {
             //按照plugin顺序更新collision索引
-            plugins.forEach((plugin) => {
+            plugins.forEach((plugin, i) => {
+                if (!isLastOfGroup(plugin, i)) return;
                 if (!this._isVisible(plugin) || !plugin.hasMesh()) {
                     return;
                 }
@@ -3047,7 +3154,8 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
                 plugin.updateCollision(context);
             });
         } else {
-            plugins.forEach((plugin) => {
+            plugins.forEach((plugin, i) => {
+                if (!isLastOfGroup(plugin, i)) return;
                 if (!this._isVisible(plugin) || !plugin.hasMesh()) {
                     return;
                 }
@@ -3061,6 +3169,7 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
         }
 
         plugins.forEach((plugin, idx) => {
+            if (!isLastOfGroup(plugin, idx)) return;
             const hasMesh = this._isVisitable(plugin);
             if (!hasMesh || !terrainSkinFilter(plugin)) {
                 return;
@@ -3244,9 +3353,23 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
         }
     }
 
-    _createOneTile(tileInfo, tileData) {
-        if (!tileData.loadTime || tileData._empty) return;
-        // const parentContext = this._parentContext;
+    /**
+     * 构建一个瓦片内全部 plugin 的几何/mesh。
+     *
+     * 【分片】z17 父级垫底瓦片在 z18 下被放大，要素密度是普通瓦片的数倍，单个瓦片的 icon
+     * 几何构建（createGeometries + prepareLabelIndex 字形查找）实测可达 400ms+，而 _createOneTile
+     * 是解析时间片的不可分割单元（_drainParseQueue 的 3ms/帧预算切不进来），造成漫游期单帧卡顿。
+     * 现在按 plugin 分片：每个 plugin 的 createTile 独立（tileCache[idx] 按 plugin 存几何），
+     * 完成一个后检查时间预算，超时则返回下一个待处理索引，由调用方在下帧续算。
+     *
+     * @param {object} tileInfo
+     * @param {object} tileData
+     * @param {number} [startIdx=0]    从哪个 plugin 索引开始（续算）
+     * @param {number} [timeBudget=0]  本次调用的时间预算（ms），<=0 表示不分片一次做完
+     * @returns {number} 下一个待处理的 plugin 索引；-1 表示全部完成
+     */
+    _createOneTile(tileInfo, tileData, startIdx = 0, timeBudget = 0) {
+        if (!tileData.loadTime || tileData._empty) return -1;
         let tileCache = tileData.cache;
         if (!tileCache) {
             tileCache = tileData.cache = {};
@@ -3255,20 +3378,32 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
         const tilePoint = TILE_POINT.set(tileInfo.extent2d.xmin, tileInfo.extent2d.ymax);
         const tileTransform = tileInfo.transform = tileInfo.transform || this.calculateTileMatrix(tilePoint, tileInfo.z, tileData.extent);
         const tileTranslationMatrix = tileInfo.tileTranslationMatrix = tileInfo.tileTranslationMatrix || this.calculateTileTranslationMatrix(tilePoint, tileInfo.z);
-        const terrainTileTransform = tileInfo.terrainTransform = tileInfo.terrainTransform || this.calculateTerrainTileMatrix(tilePoint, tileInfo.z, tileInfo.extent);
+        const terrainTileTransform = tileInfo.terrainTransform = tileInfo.terrainTransform || this.calculateTerrainTileMatrix(tilePoint, tileInfo.z, tileData.extent);
         const pluginData = [];
         pushIn(pluginData, tileData.data);
         pushIn(pluginData, tileData.featureData);
 
         const plugins = this._getFramePlugins(tileData);
+        const timeStart = performance.now();
+        let processed = 0;
+        let next = -1;
+        // 共享 plugin（同签名规则合并）：每个有数据的成员规则都要 createTile——VT 数据按规则索引
+        // 分别打包（pluginData[idx]），同签名规则可能是同一类要素在不同 zoom 的 LOD 变体
+        // （如 big-style 的 10 类 × 8 级），同一 zoom 下多条规则可同时有数据，各自 mesh 独立
+        // （symbolIndex 不同），painter 支持承载多 symbol 的 mesh。这里不能按「只处理最后一个」跳过，
+        // 否则有数据的规则被丢弃（表现为管线不可见）。draw 侧仍按 painter 去重（每帧画一次）。
 
-        plugins.forEach((plugin, idx) => {
-            if (!plugin) {
-                return;
+        for (let idx = startIdx; idx < plugins.length; idx++) {
+            const plugin = plugins[idx];
+            if (!plugin || !pluginData[idx]) {
+                continue;
             }
-            if (!pluginData[idx]) {
-                return;
+            // 分片：已处理至少一个 plugin 且时间预算耗尽 → 返回下一个待处理索引
+            if (timeBudget > 0 && processed > 0 && performance.now() - timeStart >= timeBudget) {
+                next = idx;
+                break;
             }
+            processed++;
             const isRenderingTerrainSkin = isRenderingTerrain && terrainSkinFilter(plugin);
             const regl = this.regl || this.device;
             const gl = this.gl;
@@ -3316,7 +3451,11 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
                     tileData.featureData[idx - tileData.data.length] = 'geometry created';
                 }
             }
-        });
+        }
+        if (next >= 0) {
+            // 未完成：调用方把 (tileInfo, tileData, next) 入续算队列，下帧继续
+            return next;
+        }
         // 【内存记账校准】geometry 构建后瓦片进入稳态（features 已清空、slot 已
         // 替换为占位符），解析期快照 _memSize 严重高于稳态真实驻留（实测 3-9 倍），
         // 会把每层 128MB 的 LRU 内存预算提前耗尽、导致过早驱逐与重复请求。
@@ -3325,6 +3464,7 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
         if (maptalks.GlobalConfig.vtMemorySizeCalibration !== false) {
             this._refreshTileMemSize(tileInfo, tileData);
         }
+        return -1;
     }
 
     _refreshTileMemSize(tileInfo, tileData) {
@@ -3678,6 +3818,15 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
 
     _initPlugins() {
         const { style, featureStyle } = this.layer._getComputedStyle();
+        // 【性能·plugin 合并】renderPlugin 签名（type + dataConfig + sceneConfig）完全相同的样式规则
+        // 共享同一个 plugin/painter 实例：每条规则原本各建一个 painter，每帧各做一次整场景 draw，
+        // N 条规则 × M 个瓦片 = N×M 次 regl command；合并后同签名规则只 draw 一次（regl 内部按 mesh 批处理），
+        // 管网图层（38 条规则，18 条活跃）的交互帧 draw 提交可降一半以上。
+        // 共享的前提：Painter 的 material/defines 按 mesh 独立（lineColor/lineWidth 走 fn-type 顶点属性，
+        // dasharray/纹理走 mesh 级 uniform），一个 painter 可承载不同 symbol 的 mesh；
+        // symbolDef 按 __ruleIndices 的顺序紧凑排列，createMeshes 再把 context.pluginIndex
+        // 映射为成员槽位，重写 packer 恒为 0 的 symbolIndex.index，避免串用首条规则的样式。
+        // filter 不同的规则仍由 worker 分别打包（数据层不变），只是共用一个 painter 绘制。
         const plugins = style.map((style, idx) => {
             const config = style.renderPlugin;
             if (!config) {
@@ -3691,6 +3840,7 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
             plugin.style = style;
             return plugin;
         });
+        this._mergeSameSignaturePlugins(plugins, style);
         const featurePlugins = [];
         featureStyle.forEach((featureStyle, idx) => {
             const config = featureStyle.renderPlugin;
@@ -3731,6 +3881,47 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
         }
 
         return plugins;
+    }
+
+    /**
+     * 同签名样式规则共享 plugin（见 _initPlugins 注释）。
+     * 共享 plugin 记录 __ruleIndices（升序的规则索引列表）；Painter 接收与该列表同序的
+     * 紧凑 symbol 数组，createMeshes 再把当前规则索引映射为数组槽位。
+     * Painter 构造时的 pluginIndex 来自实际执行 startFrame 的组内最后规则。
+     * @param {Array} plugins 与 style 等长的 plugin 数组（原地修改）
+     * @param {Array} style  计算后的样式数组
+     */
+    _mergeSameSignaturePlugins(plugins, style) {
+        if (!plugins || !style || maptalks.GlobalConfig.vtMergeSameSignaturePlugins === false) {
+            return;
+        }
+        const groups = new Map();
+        for (let i = 0; i < plugins.length; i++) {
+            const plugin = plugins[i];
+            const config = style[i] && style[i].renderPlugin;
+            if (!plugin || !config) {
+                continue;
+            }
+            // 签名：plugin 类型 + 数据配置 + 场景配置。symbol 不参与签名（按 mesh 独立）。
+            // 需要排除的 sceneConfig 字段：无——excludes 等也是 painter 级行为，必须一致才共享。
+            const sig = config.type + '|' + stableStringify(config.dataConfig || {}) + '|' + stableStringify(config.sceneConfig || {});
+            let group = groups.get(sig);
+            if (!group) {
+                group = { plugin, rules: [] };
+                groups.set(sig, group);
+            }
+            group.rules.push(i);
+        }
+        groups.forEach((group) => {
+            if (group.rules.length < 2) {
+                return;
+            }
+            const shared = group.plugin;
+            shared.__ruleIndices = group.rules;
+            for (let k = 0; k < group.rules.length; k++) {
+                plugins[group.rules[k]] = shared;
+            }
+        });
     }
 
     _createRenderPlugin(config) {
@@ -3990,7 +4181,50 @@ class VectorTileLayerRenderer extends CanvasCompatible(TileLayerRendererable(Lay
         if (tileImage && tileImage.features) {
             tileImage.features = [];
         }
-        this._createOneTile(tileInfo, tileImage);
+        // 【分片】onTileLoad 在解析阶段二被逐瓦片调用；单瓦片几何构建可能达数百 ms
+        // （z17 父级瓦片 icon 几何），超出 per-tile 时间片的不可分割单元。
+        // 这里带预算调用，未完成的 plugin 推入续算队列，由 _drainParseQueue 下帧继续。
+        // 非解析上下文（features:'id' 惰性 fetch 等直接 onTileLoad 的路径）一次做完。
+        const next = this._createOneTile(tileInfo, tileImage, 0, this._parsingTile ? this._getParseTimeBudget() : 0);
+        if (next >= 0) {
+            (this._tileSliceQueue || (this._tileSliceQueue = [])).push({ tileInfo, tileData: tileImage, next });
+        }
+    }
+
+    /**
+     * 消化瓦片几何构建的续算队列（按 plugin 分片的未完成部分）。
+     * 每帧受同一时间预算约束；完成一个瓦片全部 plugin 后才计入内存记账。
+     * 返回本帧是否仍有未完成项（调用方据此 setToRedraw 保证收敛）。
+     */
+    _drainTileSliceQueue(timeStart, timeBudget) {
+        const queue = this._tileSliceQueue;
+        if (!queue || !queue.length) {
+            return false;
+        }
+        // 本帧预算已被解析耗尽时，仍至少推进一个瓦片的一个 plugin（收敛保证）
+        let progressed = 0;
+        while (queue.length) {
+            const head = queue[0];
+            // 瓦片在排队期间被 LRU 淘汰 / 移出视野：tileCache 已无此瓦片，丢弃续算项
+            // （继续构建会把几何挂到已释放的 tileCache 上）
+            const tid = head.tileInfo && head.tileInfo.id;
+            if (!tid || !this.tileCache || !this.tileCache.get(tid)) {
+                queue.shift();
+                continue;
+            }
+            if (progressed > 0 && timeBudget > 0 && performance.now() - timeStart >= timeBudget) {
+                break;
+            }
+            const next = this._createOneTile(head.tileInfo, head.tileData, head.next, timeBudget > 0 ? Math.max(1, timeBudget - (performance.now() - timeStart)) : 0);
+            progressed++;
+            if (next >= 0) {
+                head.next = next;
+                // 该瓦片本帧未完成：下一帧继续（保持队头，FIFO）
+                break;
+            }
+            queue.shift();
+        }
+        return queue.length > 0;
     }
 
     _findTileAltitude(tileImage) {
