@@ -371,10 +371,12 @@ export default class FBORayPicking {
         }
         this._currentShader = shader;
         // meshId 与 _currentMeshes 的索引一一对应，供 _packData 反查命中 mesh；本批次只写私有映射表。
-        meshes.forEach((m, idx) => {
-            this._meshIds.set(m, idx + this._currentMeshes.length);
-            this._currentMeshes.push(m);
-        });
+        // 先取本批次基准索引，再统一追加，避免边写入边改变 length 造成 meshId 偏移。
+        const meshIdBase = this._currentMeshes.length;
+        for (let i = 0; i < meshes.length; i++) {
+            this._meshIds.set(meshes[i], meshIdBase + i);
+            this._currentMeshes.push(meshes[i]);
+        }
         this._renderer.render(shader, uniforms, this._scene, fbo);
         return this;
     }

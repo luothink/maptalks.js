@@ -1131,12 +1131,19 @@ class Painter {
             }
             // globe：用球面相机矩阵重建拾取点（与渲染 morph 的矩阵一致）
             const isGlobe = GlobeUtil && GlobeUtil.isGlobeRendering(map);
-            const all = picking.pickAll(x, y, tolerance, uniforms, {
-                viewMatrix: isGlobe && map._globeViewMatrix ? map._globeViewMatrix : map.viewMatrix,
-                projMatrix: isGlobe && map._globeProjMatrix ? map._globeProjMatrix : map.projMatrix,
-                returnPoint: this.layer.options['pickingPoint'] && this.sceneConfig.pickingPoint !== false,
-                logDepthBufFC: 2.0 / (Math.log(map.cameraFar + 1.0) / Math.LN2)
-            });
+            let all = [];
+            try {
+                all = picking.pickAll(x, y, tolerance, uniforms, {
+                    viewMatrix: isGlobe && map._globeViewMatrix ? map._globeViewMatrix : map.viewMatrix,
+                    projMatrix: isGlobe && map._globeProjMatrix ? map._globeProjMatrix : map.projMatrix,
+                    returnPoint: this.layer.options['pickingPoint'] && this.sceneConfig.pickingPoint !== false,
+                    logDepthBufFC: 2.0 / (Math.log(map.cameraFar + 1.0) / Math.LN2)
+                });
+            } catch (e) {
+                // FBO 读取/二次渲染仍可能遇到瓦片过渡瞬态；降级为该 painter 本帧无命中，
+                // 不让 identify(multiple) 因单 painter 异常中断。
+                console.debug('[VT pick] picking.readback skipped in painter', this.pluginIndex, this.sceneConfig && this.sceneConfig.type, e);
+            }
             for (let j = 0; j < all.length; j++) {
                 const result = this._toPickResult(all[j], picking);
                 if (!result) continue;
@@ -1428,12 +1435,18 @@ class Painter {
             if (!renderError && picking.getRenderedMeshes().length) {
                 // globe：用球面相机矩阵重建拾取点（与渲染 morph 的矩阵一致）
                 const isGlobe = GlobeUtil && GlobeUtil.isGlobeRendering(map);
-                picked = picking.pick(x, y, tolerance, uniforms, {
-                    viewMatrix: isGlobe && map._globeViewMatrix ? map._globeViewMatrix : map.viewMatrix,
-                    projMatrix: isGlobe && map._globeProjMatrix ? map._globeProjMatrix : map.projMatrix,
-                    returnPoint: this.layer.options['pickingPoint'] && this.sceneConfig.pickingPoint !== false,
-                    logDepthBufFC: 2.0 / (Math.log(map.cameraFar + 1.0) / Math.LN2)
-                });
+                try {
+                    picked = picking.pick(x, y, tolerance, uniforms, {
+                        viewMatrix: isGlobe && map._globeViewMatrix ? map._globeViewMatrix : map.viewMatrix,
+                        projMatrix: isGlobe && map._globeProjMatrix ? map._globeProjMatrix : map.projMatrix,
+                        returnPoint: this.layer.options['pickingPoint'] && this.sceneConfig.pickingPoint !== false,
+                        logDepthBufFC: 2.0 / (Math.log(map.cameraFar + 1.0) / Math.LN2)
+                    });
+                } catch (e) {
+                    // FBO 读取/二次渲染仍可能遇到瓦片过渡瞬态；降级为该 painter 本帧无命中，
+                    // 不让 identify 因单 painter 异常中断。
+                    console.debug('[VT pick] picking.readback skipped in painter', this.pluginIndex, this.sceneConfig && this.sceneConfig.type, e);
+                }
             }
             const result = this._toPickResult(picked, picking);
             if (result) {
